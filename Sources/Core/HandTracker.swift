@@ -421,7 +421,9 @@ final class HandTracker {
                 let x = simd_normalize(simd_cross(along, normal))
                 let m = simd_float3x3(x, normal, simd_cross(x, normal))
                 let q = simd_quatf(m)
+                if q.vector.x.isFinite && q.vector.y.isFinite && q.vector.z.isFinite && q.vector.w.isFinite {
                 hand.palmRotation = hand.visible ? simd_slerp(hand.palmRotation, q, 0.6) : q
+                }
             }
 
             // Grip: most fingertips folded back towards the wrist (image-space ratios are robust).

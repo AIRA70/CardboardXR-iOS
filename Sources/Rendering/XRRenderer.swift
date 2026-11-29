@@ -57,14 +57,26 @@ final class XRRenderer: NSObject, MTKViewDelegate {
         guard let q = dev.makeCommandQueue(), let lib = dev.makeDefaultLibrary() else { return nil }
         queue = q
 
+        var errors: [String] = []
         func pipeline(_ frag: String) -> MTLRenderPipelineState? {
             let d = MTLRenderPipelineDescriptor()
             d.vertexFunction = lib.makeFunction(name: "fullscreenVertex")
-            d.fragmentFunction = lib.makeFunction(name: frag)
+            guard let f = lib.makeFunction(name: frag) else { errors.append("\(frag): missing"); return nil }
+            d.fragmentFunction = f
             d.colorAttachments[0].pixelFormat = XRRenderer.colorFormat
-            return try? dev.makeRenderPipelineState(descriptor: d)
+            do { return try dev.makeRenderPipelineState(descriptor: d) }
+            catch { errors.append("\(frag): \(error.localizedDescription)"); return nil }
         }
-        guard let c = pipeline("compositeFragment"), let d = pipeline("distortFragment") else { return nil }
+        let full = pipeline("compositeFragment")
+        guard let c = full ?? pipeline("compositeFragmentLite"), let d = pipeline("distortFragment") else {
+            let msg = "Renderer failed: " + errors.joined(separator: " | ")
+            DispatchQueue.main.async { core.showHint(msg, seconds: 600) }
+            return nil
+        }
+        if full == nil {
+            let msg = "Using simple renderer (liquid glass off): " + errors.joined(separator: " | ")
+            DispatchQueue.main.async { core.showHint(String(msg.prefix(300)), seconds: 20) }
+        }
         compositePSO = c
         distortPSO = d
 

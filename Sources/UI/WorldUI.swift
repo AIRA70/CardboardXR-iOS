@@ -430,6 +430,7 @@ final class WorldUIController {
         guard !panel.node.isHidden, panel.size.width > 0 else { return out }
         let m = panel.node.simdWorldTransform.inverse * headTransform
         for c in 0..<4 { for r in 0..<4 { out[c * 4 + r] = m[c][r] } }
+        guard out[0..<16].allSatisfy({ $0.isFinite }) else { return [Float](repeating: 0, count: 412) }
         let k = Float(panel.metresPerPoint)
         out[16] = Float(panel.size.width) / 2
         out[17] = Float(panel.size.height) / 2
