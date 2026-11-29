@@ -4,6 +4,8 @@ import UIKit
 final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        Diag.start()
+        Diag.stage("didFinishLaunching")
         application.isIdleTimerDisabled = true
         return true
     }
@@ -52,8 +54,21 @@ struct RootView: View {
                         .onEnded { value in core.touchEnded(value.location) }
                 )
             HUDRoot()
+            if let text = core.diagText {
+                VStack {
+                    Spacer()
+                    Text(text)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(10)
+                        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(.bottom, 24)
+                        .padding(.horizontal, 60)
+                }
+                .allowsHitTesting(false)
+            }
         }
         .ignoresSafeArea()
-        .onAppear { core.start() }
+        .onAppear { Diag.stage("RootView.onAppear → core.start"); core.start(); Diag.stage("core.start done") }
     }
 }

@@ -30,6 +30,8 @@ final class XRCore: ObservableObject {
     /// Starts by scanning the room; "OK" locks the scanned mesh in as the room's physics skeleton.
     @Published private(set) var roomState: RoomState = .scanning
     @Published var hint: String?
+    /// Diagnostics line shown in every mode (renderer problems, safe mode).
+    @Published var diagText: String?
     @Published private(set) var status = CoreStatus()
 
     let pointer = PointerModel()
@@ -109,6 +111,8 @@ final class XRCore: ObservableObject {
     // MARK: Setup
 
     init() {
+        Diag.start()
+        Diag.stage("XRCore.init")
         scene.background.contents = UIColor.clear
         scene.physicsWorld.gravity = SCNVector3(0, -9.8, 0)
         scene.physicsWorld.timeStep = 1.0 / 180.0
@@ -160,8 +164,12 @@ final class XRCore: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        Diag.stage("runSession")
         runSession(reset: true)
+        Diag.stage("gyro.start")
         gyro.start()
+        Diag.stage("demo enter")
+        if Diag.safeMode { diagText = "Safe mode: last launch showed no picture. Simple renderer, no hand physics. Log: Files → On My iPhone → CardboardXR → diagnostics.txt" }
         scene.rootNode.addChildNode(ui.root)
         let d = activeDemo
         contentRoot.addChildNode(d.root)
@@ -305,10 +313,12 @@ final class XRCore: ObservableObject {
 
         // Hands
         // The on-screen UI is never masked (only the 3D panels are, by the compositor), so no 2D mask.
+        Diag.stage("tick: hands")
         hands.submit(frame: frame, wantMask: false, maskMaxDepth: 1.0)
         let events = hands.update(now: frame.timestamp)
         handVisuals.update(hands: hands.hands, show: settings.showJoints && !activeDemo.usesPhysicsHands, cameraPosition: head.translation)
-        physicsHand.enabled = activeDemo.usesPhysicsHands
+        Diag.stage("tick: physics hand")
+        physicsHand.enabled = activeDemo.usesPhysicsHands && !Diag.safeMode
         physicsHand.showVisuals = settings.showJoints
         physicsHand.update(hands: hands.hands, holding: grab.holding, cameraPosition: cameraTransform.translation, dt: dt)
         grab.update(dt: dt)
@@ -316,8 +326,11 @@ final class XRCore: ObservableObject {
 
         trackingState = frame.camera.trackingState
         updatePointer(now: frame.timestamp)
+        Diag.stage("tick: route")
         route(events)
+        Diag.stage("tick: ui")
         ui.tick(now: frame.timestamp)
+        Diag.stage("tick: room")
 
         // Room understanding
         if frameIndex % 12 == 0 { updateAnchors(frame) }
@@ -325,8 +338,11 @@ final class XRCore: ObservableObject {
         if frameIndex % 3 == 0 { updateSafety(frame) }
         updateMeshAppearance()
 
+        Diag.stage("tick: room build")
         stepRoomBuild()
+        Diag.stage("tick: demo \(currentDemo)")
         activeDemo.update(dt: dt)
+        Diag.stage("tick: done")
 
         // Stats
         fpsCount += 1
