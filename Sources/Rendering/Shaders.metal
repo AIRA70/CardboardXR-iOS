@@ -20,7 +20,10 @@ struct CompositeUniforms {
     float4 intrinsics;    // fx, fy, cx, cy  (camera image pixels)
     float4 params;        // 1/passthroughZoom, passthroughOpacity, depthA, depthB
     float4 flags;         // personOcclusion, envOcclusion, hasSegmentation, hasSceneDepth
-    float4 extra;         // envDepthBias, edgeSoftness, 0, 0
+    float4 extra;         // envDepthBias, eyeOffsetX, 0, 0
+    float4 rot0;          // camera <- render-head rotation (timewarp), columns
+    float4 rot1;
+    float4 rot2;
 };
 
 static inline float3 srgbToLinear(float3 c) {
@@ -63,17 +66,30 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
     float eyeX = u.extra.y;           // eye position relative to the camera (metres, camera x axis)
     bool hasDepth = u.flags.w > 0.5;
 
-    // Per-eye re-projection: an eye ray (t) at depth z appears to the camera at t + (eyeX / z, 0).
-    float2 tc = t;
+    // Timewarp: rotate this eye's ray into the camera that captured the frame (the camera runs at
+    // 60 Hz, the display at 120 Hz, and the head pose is predicted to the moment of display).
+    float3x3 W = float3x3(u.rot0.xyz, u.rot1.xyz, u.rot2.xyz);
+    float3 dir = W * float3(t.x, t.y, -1.0);
+    float2 tc = dir.xy / max(-dir.z, 1e-3f);
+
+    // Per-eye view: re-project the camera to each eye using depth. Hands use the sharper
+    // people-segmentation depth so they don't smear; the rest of the room uses LiDAR.
     if (fabs(eyeX) > 1e-4f) {
+        float3 eyeP = W * float3(eyeX, 0.0, 0.0);
+        bool hasPeople = u.flags.z > 0.5;
         for (int i = 0; i < 3; i++) {
+            float2 duv = saturate(float2(K.z + K.x * tc.x, K.w - K.y * tc.y) / imageSize);
             float z = 1.5f;
             if (hasDepth) {
-                float2 duv = float2(K.z + K.x * tc.x, K.w - K.y * tc.y) / imageSize;
-                float d = sceneDepth.sample(pnt, saturate(duv)).r;
+                float d = sceneDepth.sample(pnt, duv).r;
                 if (d > 0.08f) { z = d; }
             }
-            tc = float2(t.x + eyeX / z, t.y);
+            if (hasPeople && segmentation.sample(pnt, duv).r > 0.5f) {
+                float pd = personDepth.sample(pnt, duv).r;
+                if (pd > 0.08f) { z = pd; }
+            }
+            float3 P = eyeP + dir * (z / max(-dir.z, 1e-3f));
+            tc = P.xy / max(-P.z, 1e-3f);
         }
     }
 

@@ -290,6 +290,7 @@ final class RoomMesh {
     ]
 
     var count: Int { nodes.count }
+    private(set) var frozen = false
 
     func setAppearance(_ a: MeshAppearance) {
         guard a != appearance else { return }
@@ -299,6 +300,7 @@ final class RoomMesh {
     }
 
     func update(anchors: [ARMeshAnchor], maxRebuilds: Int = 4) {
+        guard !frozen else { return }
         var rebuilt = 0
         var seen = Set<UUID>()
         for a in anchors {
@@ -330,6 +332,36 @@ final class RoomMesh {
     func clear() {
         for (_, v) in nodes { v.node.removeFromParentNode() }
         nodes.removeAll()
+        frozen = false
+    }
+
+    /// Lock the scanned room in: rebuild every chunk once and turn it into static physics.
+    func freeze(anchors: [ARMeshAnchor]) {
+        frozen = false
+        update(anchors: anchors, maxRebuilds: Int.max)
+        for (_, v) in nodes {
+            guard let geo = v.node.geometry else { continue }
+            let shape = SCNPhysicsShape(geometry: geo, options: [.type: SCNPhysicsShape.ShapeType.concavePolyhedron])
+            let body = SCNPhysicsBody(type: .static, shape: shape)
+            body.friction = 0.9
+            body.restitution = 0.15
+            v.node.physicsBody = body
+        }
+        frozen = true
+    }
+
+    /// Bounding box of the scanned room (world space).
+    var bounds: (min: SIMD3<Float>, max: SIMD3<Float>)? {
+        var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude), hi = -lo
+        var any = false
+        for (_, v) in nodes {
+            let (a, b) = v.node.boundingBox
+            for corner in [SIMD3<Float>(a.x, a.y, a.z), SIMD3<Float>(b.x, b.y, b.z)] {
+                let w = v.node.simdConvertPosition(corner, to: nil)
+                lo = simd_min(lo, w); hi = simd_max(hi, w); any = true
+            }
+        }
+        return any ? (lo, hi) : nil
     }
 }
 

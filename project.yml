@@ -39,6 +39,7 @@ targets:
         UIRequiredDeviceCapabilities: [arkit, metal]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeRight]
         UIRequiresFullScreen: true
+        CADisableMinimumFrameDurationOnPhone: true
         UIStatusBarHidden: true
         UIViewControllerBasedStatusBarAppearance: false
         UILaunchScreen: {}

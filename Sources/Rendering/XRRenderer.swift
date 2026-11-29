@@ -10,6 +10,9 @@ struct CompositeUniforms {
     var params: SIMD4<Float>
     var flags: SIMD4<Float>
     var extra: SIMD4<Float>
+    var rot0: SIMD4<Float>   // camera-frame <- render-head rotation (timewarp), columns
+    var rot1: SIMD4<Float>
+    var rot2: SIMD4<Float>
 }
 
 struct DistortUniforms {
@@ -39,6 +42,9 @@ final class XRRenderer: NSObject, MTKViewDelegate {
     private var targets: [EyeTarget] = []
     private var targetKey = ""
     private var lastTime: CFTimeInterval = 0
+    private var gpuTimeAvg: Double = 0
+    private var dynamicScale: Float = 1
+    private var lastScaleChange: CFTimeInterval = 0
 
     static let colorFormat: MTLPixelFormat = .bgra8Unorm_srgb
 
@@ -101,8 +107,7 @@ final class XRRenderer: NSObject, MTKViewDelegate {
             let tanX = (imgW / 2) / fx * 0.97
             layout.stereo = false
             layout.eyeTan = SIMD2(tanX, tanX * H / W)
-            // The 3D layer renders at 75% and is upscaled in the composite (camera stays full-res).
-            let size = CGSize(width: CGFloat(Int(W * rs * 0.75)), height: CGFloat(Int(H * rs * 0.75)))
+            let size = CGSize(width: CGFloat(Int(W * rs)), height: CGFloat(Int(H * rs)))
             return (layout, size, nil, nil)
         }
 
@@ -133,7 +138,7 @@ final class XRRenderer: NSObject, MTKViewDelegate {
         tanY = clampf(tanY, 0.4, 1.6)
         layout.stereo = true
         layout.eyeTan = SIMD2(tanX, tanY)
-        let w = min(1600, Int(W / 2 * 1.1 * rs))
+        let w = min(2048, Int(W / 2 * 1.4 * rs))
         let h = max(64, Int(Float(w) * tanY / tanX))
         let left = DistortUniforms(lens: SIMD4(lx, ly, mpp, s.screenToLens), k: SIMD4(s.k1, s.k2, tanX, tanY))
         let right = DistortUniforms(lens: SIMD4(rx, ly, mpp, s.screenToLens), k: SIMD4(s.k1, s.k2, tanX, tanY))
@@ -198,12 +203,19 @@ final class XRRenderer: NSObject, MTKViewDelegate {
         let dt = Float(lastTime == 0 ? 1.0 / 60 : min(0.1, now - lastTime))
         lastTime = now
 
-        // Adaptive resolution under thermal pressure.
-        switch ProcessInfo.processInfo.thermalState {
-        case .serious: core.renderScale = 0.8
-        case .critical: core.renderScale = 0.6
-        default: core.renderScale = 1.0
+        // Adaptive resolution: hold 120 Hz by trading resolution for GPU time, and back off when hot.
+        if now - lastScaleChange > 1.0 {
+            let budget = 1.0 / Double(max(60, view.preferredFramesPerSecond))
+            if gpuTimeAvg > budget * 0.85 { dynamicScale = max(0.65, dynamicScale - 0.05); lastScaleChange = now }
+            else if gpuTimeAvg < budget * 0.6 && dynamicScale < 1.0 { dynamicScale = min(1.0, dynamicScale + 0.05); lastScaleChange = now }
         }
+        var thermalCap: Float = 1
+        switch ProcessInfo.processInfo.thermalState {
+        case .serious: thermalCap = 0.8
+        case .critical: thermalCap = 0.6
+        default: break
+        }
+        core.renderScale = min(dynamicScale, thermalCap)
 
         let (layout, eyeSize, distortL, distortR) = computeLayout(drawable: view.drawableSize, scale: view.contentScaleFactor, frame: frame)
         ensureTargets(stereo: layout.stereo, size: eyeSize)
@@ -228,6 +240,14 @@ final class XRRenderer: NSObject, MTKViewDelegate {
         let intr = SIMD4<Float>(K[0][0], K[1][1], K[2][0], K[2][1])
         let imgSize = SIMD2<Float>(Float(frame.camera.imageResolution.width), Float(frame.camera.imageResolution.height))
         let eyes = layout.stereo ? [core.eyeL, core.eyeR] : [core.eyeMono]
+        // Rotation from the (predicted, smoothed) render head to the camera that took this frame:
+        // re-aims the 60 Hz camera image at every 120 Hz frame so the room never lags the 3D content.
+        func upper(_ m: simd_float4x4) -> simd_float3x3 {
+            simd_float3x3(SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.z),
+                          SIMD3(m.columns.1.x, m.columns.1.y, m.columns.1.z),
+                          SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z))
+        }
+        let warp = upper(frame.camera.transform).transpose * upper(core.headTransform)
 
         for (i, eye) in eyes.enumerated() {
             let t = targets[i]
@@ -270,7 +290,10 @@ final class XRRenderer: NSObject, MTKViewDelegate {
                              (s.envOcclusion && demo.environmentOcclusion) ? 1 : 0,
                              (seg != nil && pdepth != nil) ? 1 : 0,
                              sdepth != nil ? 1 : 0),
-                extra: SIMD4(0.03, layout.stereo ? (i == 0 ? -s.ipd / 2 : s.ipd / 2) : 0, 0, 0))
+                extra: SIMD4(0.03, layout.stereo ? (i == 0 ? -s.ipd / 2 : s.ipd / 2) : 0, 0, 0),
+                rot0: SIMD4(warp.columns.0, 0),
+                rot1: SIMD4(warp.columns.1, 0),
+                rot2: SIMD4(warp.columns.2, 0))
             enc.setFragmentBytes(&u, length: MemoryLayout<CompositeUniforms>.stride, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             enc.endEncoding()
@@ -298,7 +321,14 @@ final class XRRenderer: NSObject, MTKViewDelegate {
             }
         }
 
-        cb.addCompletedHandler { _ in _ = keepAlive }
+        cb.addCompletedHandler { [weak self] buffer in
+            _ = keepAlive
+            let t = buffer.gpuEndTime - buffer.gpuStartTime
+            DispatchQueue.main.async {
+                guard let self, t > 0, t < 0.2 else { return }
+                self.gpuTimeAvg = self.gpuTimeAvg * 0.9 + t * 0.1
+            }
+        }
         cb.present(drawable)
         cb.commit()
     }
@@ -319,7 +349,7 @@ struct XRMetalView: UIViewRepresentable {
         v.colorPixelFormat = XRRenderer.colorFormat
         v.depthStencilPixelFormat = .invalid
         v.framebufferOnly = true
-        v.preferredFramesPerSecond = 60
+        v.preferredFramesPerSecond = 120   // ProMotion
         v.contentScaleFactor = StereoMath.nativeScale
         v.enableSetNeedsDisplay = false
         v.isPaused = false

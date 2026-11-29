@@ -25,6 +25,9 @@ final class XRCore: ObservableObject {
     }
     @Published private(set) var currentDemo: DemoID = .lobby
     @Published var showSettings = false
+    enum RoomState { case scanning, ready }
+    /// Starts by scanning the room; "OK" locks the scanned mesh in as the room's physics skeleton.
+    @Published private(set) var roomState: RoomState = .scanning
     @Published var hint: String?
     @Published private(set) var status = CoreStatus()
 
@@ -48,7 +51,8 @@ final class XRCore: ObservableObject {
     let planeColliders = PlaneColliders()
     let handVisuals = HandVisuals()
     let hands = HandTracker()
-    private let motion = CMMotionManager()
+    private let gyro = GyroHistory()
+    private var smoother = PoseSmoother()
 
     private(set) var headTransform = matrix_identity_float4x4
     private(set) var cameraTransform = matrix_identity_float4x4
@@ -85,7 +89,6 @@ final class XRCore: ObservableObject {
     lazy var cubes = CubeSandboxDemo(core: self)
     lazy var paint = PaintDemo(core: self)
     lazy var portal = PortalDemo(core: self)
-    lazy var rush = OrbRushDemo(core: self)
     lazy var video = VideoDemo(core: self)
 
     func demo(_ id: DemoID) -> DemoBase {
@@ -94,7 +97,6 @@ final class XRCore: ObservableObject {
         case .cubes: return cubes
         case .paint: return paint
         case .portal: return portal
-        case .rush: return rush
         case .video: return video
         }
     }
@@ -154,10 +156,7 @@ final class XRCore: ObservableObject {
         guard !started else { return }
         started = true
         runSession(reset: true)
-        if motion.isDeviceMotionAvailable {
-            motion.deviceMotionUpdateInterval = 1.0 / 100.0
-            motion.startDeviceMotionUpdates()
-        }
+        gyro.start()
         scene.rootNode.addChildNode(ui.root)
         let d = activeDemo
         contentRoot.addChildNode(d.root)
@@ -183,15 +182,17 @@ final class XRCore: ObservableObject {
             semantics = [.personSegmentationWithDepth]
         }
         config.frameSemantics = semantics
-        // Prefer the highest-frame-rate 4:3 format for low-latency tracking.
+        // 60 fps, full-resolution 4:3 camera (sharpest passthrough that still tracks at 60 Hz).
         if let fmt = ARWorldTrackingConfiguration.supportedVideoFormats
             .filter({ abs($0.imageResolution.width / $0.imageResolution.height - 4.0 / 3.0) < 0.01 })
-            .max(by: { ($0.framesPerSecond, -$0.imageResolution.width) < ($1.framesPerSecond, -$1.imageResolution.width) }) {
+            .filter({ $0.imageResolution.width <= 2000 })
+            .max(by: { ($0.framesPerSecond, $0.imageResolution.width) < ($1.framesPerSecond, $1.imageResolution.width) }) {
             config.videoFormat = fmt
         }
         status.lidar = semantics.contains(.sceneDepth)
         status.personSegmentation = semantics.contains(.personSegmentationWithDepth)
         session.run(config, options: reset ? [.resetTracking, .removeExistingAnchors] : [])
+        smoother.reset()
     }
 
     // MARK: Demo switching
@@ -282,16 +283,13 @@ final class XRCore: ObservableObject {
         } else {
             lockedPosition = nil
         }
-        if settings.predictMotion, let dm = motion.deviceMotion {
-            let w = dm.rotationRate
-            // CoreMotion device axes -> ARKit landscape-right camera axes.
-            let wc = SIMD3<Float>(Float(-w.y), Float(w.x), Float(w.z))
-            let latency = Float(max(0, min(0.05, now - frame.timestamp))) + 0.012
-            let angle = simd_length(wc) * latency
-            if angle > 1e-5 {
-                head = head * simd_float4x4(simd_quatf(angle: angle, axis: wc / simd_length(wc)))
-            }
+        // 120 Hz: advance the 60 Hz camera pose with integrated gyro up to when this frame is shown.
+        if settings.predictMotion {
+            let showTime = now + 0.008
+            let dq = gyro.rotation(from: frame.timestamp, to: min(showTime, frame.timestamp + 0.06))
+            head = head * simd_float4x4(dq)
         }
+        head = smoother.filter(head, dt: dt)
         headTransform = head
         headNode.simdTransform = head
         let half = settings.ipd / 2
@@ -300,7 +298,8 @@ final class XRCore: ObservableObject {
         eyeMono.simdPosition = .zero
 
         // Hands
-        hands.submit(frame: frame, wantMask: settings.mode == .handheld && settings.handOcclusion, maskMaxDepth: 1.0)
+        // The on-screen UI is never masked (only the 3D panels are, by the compositor), so no 2D mask.
+        hands.submit(frame: frame, wantMask: false, maskMaxDepth: 1.0)
         let events = hands.update(now: frame.timestamp)
         handVisuals.update(hands: hands.hands, show: settings.showJoints, cameraPosition: head.translation)
         if hands.anyVisible { lastHandSeen = frame.timestamp }
@@ -538,8 +537,8 @@ final class XRCore: ObservableObject {
     private func updateAnchors(_ frame: ARFrame) {
         let meshes = frame.anchors.compactMap { $0 as? ARMeshAnchor }
         meshAnchorCount = meshes.count
-        // The full LiDAR mesh is only built for the debug view; physics uses detected surfaces (much cheaper).
-        if settings.showMesh { roomMesh.update(anchors: meshes, maxRebuilds: 2) } else if roomMesh.count > 0 { roomMesh.clear() }
+        // While scanning, the LiDAR mesh is built live so you can see coverage; after OK it's frozen.
+        if roomState == .scanning { roomMesh.update(anchors: meshes, maxRebuilds: 3) }
         let allPlanes = frame.anchors.compactMap { $0 as? ARPlaneAnchor }
         planeColliders.update(planes: allPlanes)
         let planes = allPlanes.filter { $0.alignment == .horizontal }
@@ -555,7 +554,8 @@ final class XRCore: ObservableObject {
     }
 
     private func updateMeshAppearance() {
-        roomMesh.setAppearance(settings.showMesh ? .debug : .invisible)
+        let scanningView = roomState == .scanning && currentDemo == .lobby
+        roomMesh.setAppearance(settings.showMesh || scanningView ? .debug : (settings.realShadows ? .shadows : .invisible))
         let shadows = settings.realShadows && activeDemo.usesRoomMesh
         planeColliders.shadows = shadows
         if sunLight.light?.castsShadow != shadows { sunLight.light?.castsShadow = shadows }
@@ -611,6 +611,48 @@ final class XRCore: ObservableObject {
         trackingFade += (tTarget - trackingFade) * 0.2
     }
 
+    // MARK: Room scan
+
+    func confirmRoom() {
+        let meshes = session.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
+        roomMesh.freeze(anchors: meshes)
+        roomState = .ready
+        Synth.shared.play("start", volume: 0.6)
+        showHint(meshes.isEmpty ? "No LiDAR mesh: using detected surfaces only." : "Room locked in. Pick an experience.", seconds: 3)
+    }
+
+    func rescanRoom() {
+        roomMesh.clear()
+        roomState = .scanning
+        showSettings = false
+        if currentDemo != .lobby { open(.lobby) } else { ui.place() }
+    }
+
+    /// A random spot on a real surface in the scanned room (for dropping things in), else in front of you.
+    func randomSpawnPoint() -> SIMD3<Float> {
+        let head = headPosition
+        let planes = (session.currentFrame?.anchors ?? []).compactMap { $0 as? ARPlaneAnchor }.filter {
+            $0.alignment == .horizontal && $0.planeExtent.width * $0.planeExtent.height > 0.08
+                && simd_distance($0.transform.translation, head) < 4 && $0.transform.translation.y < head.y - 0.2
+        }
+        if !planes.isEmpty {
+            let areas = planes.map { $0.planeExtent.width * $0.planeExtent.height }
+            var pick = Float.random(in: 0..<areas.reduce(0, +))
+            var chosen = planes[0]
+            for (p, a) in zip(planes, areas) {
+                if pick < a { chosen = p; break }
+                pick -= a
+            }
+            let e = chosen.planeExtent
+            var local = SIMD3<Float>(Float.random(in: -0.4...0.4) * e.width, 0, Float.random(in: -0.4...0.4) * e.height)
+            let r = simd_quatf(angle: e.rotationOnYAxis, axis: SIMD3<Float>(0, 1, 0))
+            local = r.act(local) + chosen.center
+            return chosen.transform.transformPoint(local) + SIMD3<Float>(0, 0.45, 0)
+        }
+        let f = flatForward(headTransform.forward)
+        return head + f * Float.random(in: 0.5...0.9) + SIMD3<Float>(Float.random(in: -0.2...0.2), -0.1, 0)
+    }
+
     // MARK: Floating panel content
 
     func panelRows() -> [UIRow] {
@@ -659,7 +701,7 @@ final class XRCore: ObservableObject {
         rows.append(tabRow)
         switch settingsTab {
         case 0:
-            rows.append([toggle("set.handocc", "Hand masking", "hand.raised.slash", s.handOcclusion) { $0.handOcclusion.toggle() },
+            rows.append([toggle("set.handocc", "Hands over 3D", "hand.raised.slash", s.handOcclusion) { $0.handOcclusion.toggle() },
                          toggle("set.envocc", "LiDAR occlusion", "cube.transparent", s.envOcclusion) { $0.envOcclusion.toggle() },
                          toggle("set.safety", "Safety view", "exclamationmark.shield", s.safetyPassthrough) { $0.safetyPassthrough.toggle() }])
             rows.append([toggle("set.shadows", "Real shadows", "shadow", s.realShadows) { $0.realShadows.toggle() },
@@ -676,7 +718,7 @@ final class XRCore: ObservableObject {
             rows.append(stepperRow("set.eyedepth", "Eye offset", String(format: "%.0f mm", s.eyeDepth * 1000),
                                    dec: setting { $0.eyeDepth = max(0, $0.eyeDepth - 0.01) },
                                    inc: setting { $0.eyeDepth = min(0.12, $0.eyeDepth + 0.01) })
-                        + [.button("set.rescan", "Rescan room", symbol: "arrow.clockwise") { [weak self] in self?.runSession(reset: true) }])
+                        + [.button("set.rescan", "Rescan room", symbol: "arrow.clockwise") { [weak self] in self?.rescanRoom() }])
         case 2:
             rows.append([.button("set.viewer", s.viewer.title, symbol: "eyeglasses") { [weak self] in
                 guard let self else { return }

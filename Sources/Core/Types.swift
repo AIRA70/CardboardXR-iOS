@@ -6,11 +6,11 @@ import simd
 // MARK: - Demos
 
 enum DemoID: String, CaseIterable, Identifiable, Codable {
-    case lobby, cubes, paint, portal, rush, video
+    case lobby, cubes, paint, portal, video
 
     var id: String { rawValue }
 
-    static var experiences: [DemoID] { [.cubes, .paint, .portal, .rush, .video] }
+    static var experiences: [DemoID] { [.cubes, .paint, .portal, .video] }
 
     var title: String {
         switch self {
@@ -18,7 +18,6 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         case .cubes: return "Cube Sandbox"
         case .paint: return "Air Paint"
         case .portal: return "Portal"
-        case .rush: return "Orb Rush"
         case .video: return "360 Video"
         }
     }
@@ -29,7 +28,6 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         case .cubes: return "Put cubes on your real tables and floor, and move them by hand"
         case .paint: return "Paint in the air with your hand"
         case .portal: return "A doorway on your floor into another world"
-        case .rush: return "Hit the incoming orbs with your hand"
         case .video: return "360 and VR180 videos all around you"
         }
     }
@@ -39,13 +37,11 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         case .lobby:
             return "Look around slowly so LiDAR can scan your room, then pick an experience."
         case .cubes:
-            return "Your own room, through the camera. Look at a table or the floor and tap or pinch to put a cube there, then pick cubes up with your hand and move them. Cubes collide with the LiDAR room mesh."
+            return "Your own room, through the camera. Press Add cube to drop cubes into your room, then pinch to grab them and knock them into each other. They collide with your scanned room and your hands."
         case .paint:
             return "Paint in the air around you with your hand, like Tilt Brush. Pinch to paint; point at the tool panel and pinch to change color, brush and size."
         case .portal:
             return "Open a doorway on your floor and walk through it into another world, then look back at your room through the door."
-        case .rush:
-            return "Orbs fly toward you: hit them with your hand as they reach the rings. A minute a round, getting faster."
         case .video:
             return "Watch 360 and VR180 videos, 2D or 3D, all around you. Tap the video for the controls. Plays videos copied to the phone or linked from Google Drive."
         }
@@ -57,7 +53,6 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         case .cubes: return "cube.fill"
         case .paint: return "paintbrush.pointed.fill"
         case .portal: return "door.left.hand.open"
-        case .rush: return "circle.hexagongrid.fill"
         case .video: return "pano.fill"
         }
     }
@@ -68,7 +63,6 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         case .cubes: return .orange
         case .paint: return .pink
         case .portal: return .cyan
-        case .rush: return .purple
         case .video: return .blue
         }
     }
@@ -79,14 +73,13 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         case .cubes: return .systemOrange
         case .paint: return .systemPink
         case .portal: return .systemCyan
-        case .rush: return .systemPurple
         case .video: return .systemBlue
         }
     }
 
     var wantsHands: Bool {
         switch self {
-        case .cubes, .paint, .rush: return true
+        case .cubes, .paint: return true
         default: return false
         }
     }

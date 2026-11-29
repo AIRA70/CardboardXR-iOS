@@ -15,7 +15,6 @@ struct HUDRoot: View {
                     HUDCanvas(size: geo.size)
                         .coordinateSpace(.named("hud"))
                         .environment(\.hudPrimary, true)
-                        .modifier(HandMaskModifier())
                     PointerCursor()
                 }
             }
@@ -137,32 +136,6 @@ struct PointerCursor: View {
                 .overlay(Circle().stroke(Color.white, lineWidth: 2))
                 .position(p)
                 .allowsHitTesting(false)
-        }
-    }
-}
-
-/// Cuts the on-screen glass wherever your hand is in front of it (ARKit people segmentation + depth).
-struct HandMaskModifier: ViewModifier {
-    @EnvironmentObject private var mask: HandMaskModel
-    @EnvironmentObject private var core: XRCore
-
-    func body(content: Content) -> some View {
-        let rect = core.monoImageRect
-        let img = core.settings.handOcclusion ? mask.image : nil
-        return content.mask {
-            ZStack(alignment: .topLeading) {
-                Rectangle().fill(Color.white)
-                if let img {
-                    Image(decorative: img, scale: 1)
-                        .resizable()
-                        .interpolation(.medium)
-                        .frame(width: rect.width, height: rect.height)
-                        .blur(radius: 3)
-                        .offset(x: rect.minX, y: rect.minY)
-                        .blendMode(.destinationOut)
-                }
-            }
-            .compositingGroup()
         }
     }
 }
