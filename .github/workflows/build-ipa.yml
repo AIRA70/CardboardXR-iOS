@@ -52,6 +52,8 @@ jobs:
           # AltStore) then re-sign it with your Apple ID. Unsigned binaries fail with 0xe8008001.
           codesign --force --sign - --timestamp=none --generate-entitlement-der out/Payload/CardboardXR.app
           codesign --verify --verbose=2 out/Payload/CardboardXR.app
+          # Drop the ad-hoc resource seal: Sideloadly writes a fresh one (a stale one causes 0xe8008017).
+          rm -rf out/Payload/CardboardXR.app/_CodeSignature
           (cd out && zip -qry ../CardboardXR.ipa Payload)
           ls -lh CardboardXR.ipa
 
