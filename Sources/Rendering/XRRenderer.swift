@@ -288,6 +288,15 @@ final class XRRenderer: NSObject, MTKViewDelegate {
         let warp = upper(frame.camera.transform).transpose * upper(core.headTransform)
         let glass = useGlass ? core.ui.glassUniforms(headTransform: core.headTransform) : [Float](repeating: 0, count: 412)
 
+        // SceneKit counts every render() call as a frame and allows only ~3 in flight, so each SceneKit
+        // pass gets its own command buffer, committed straight away (queue order keeps them before the
+        // composite). Putting all four passes in one uncommitted buffer deadlocked on the 4th.
+        func sceneKitPass(_ body: (MTLCommandBuffer) -> Void) {
+            guard let scb = queue.makeCommandBuffer() else { return }
+            body(scb)
+            scb.commit()
+        }
+
         for (i, eye) in eyes.enumerated() {
             let t = targets[i]
             scn.pointOfView = eye
@@ -304,8 +313,8 @@ final class XRRenderer: NSObject, MTKViewDelegate {
             rpd.depthAttachment.clearDepth = 1.0
             rpd.depthAttachment.storeAction = .store
             Diag.stage("draw: SceneKit eye \(i)")
-            scn.render(atTime: now, viewport: CGRect(x: 0, y: 0, width: t.color.width, height: t.color.height),
-                       commandBuffer: cb, passDescriptor: rpd)
+            sceneKitPass { scn.render(atTime: now, viewport: CGRect(x: 0, y: 0, width: t.color.width, height: t.color.height),
+                                      commandBuffer: $0, passDescriptor: rpd) }
             Diag.stage("draw: UI layer eye \(i)")
 
             // Panel icons/text render in their own layer so the glass can sit between world and UI.
@@ -321,8 +330,8 @@ final class XRRenderer: NSObject, MTKViewDelegate {
             upd.depthAttachment.loadAction = .clear
             upd.depthAttachment.clearDepth = 1.0
             upd.depthAttachment.storeAction = .dontCare
-            scn.render(atTime: now, viewport: CGRect(x: 0, y: 0, width: t.uiColor.width, height: t.uiColor.height),
-                       commandBuffer: cb, passDescriptor: upd)
+            sceneKitPass { scn.render(atTime: now, viewport: CGRect(x: 0, y: 0, width: t.uiColor.width, height: t.uiColor.height),
+                                      commandBuffer: $0, passDescriptor: upd) }
             eye.camera?.categoryBitMask = worldMask
             } else {
                 // Simple renderer: panel content stays in the world layer.
