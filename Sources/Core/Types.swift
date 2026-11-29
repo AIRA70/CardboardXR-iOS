@@ -139,13 +139,13 @@ struct XRSettings: Codable, Equatable {
     var handOcclusion = true
     var envOcclusion = true
     var showMesh = false
-    var realShadows = false
+    var realShadows = true
     var safetyPassthrough = true
     var dwellSelect = true
     var maxBrightness = true
     var hudScale: Float = 1.0          // floating panel size multiplier
 
-    private static let key = "CardboardXR.settings.v2"
+    private static let key = "CardboardXR.settings.v3"
 
     static func load() -> XRSettings {
         guard let data = UserDefaults.standard.data(forKey: key),

@@ -290,7 +290,7 @@ final class XRRenderer: NSObject, MTKViewDelegate {
                              (s.envOcclusion && demo.environmentOcclusion) ? 1 : 0,
                              (seg != nil && pdepth != nil) ? 1 : 0,
                              sdepth != nil ? 1 : 0),
-                extra: SIMD4(0.03, layout.stereo ? (i == 0 ? -s.ipd / 2 : s.ipd / 2) : 0, 0, 0),
+                extra: SIMD4(0.03, layout.stereo ? (i == 0 ? -s.ipd / 2 : s.ipd / 2) : 0, core.roomDepth, core.handDepth),
                 rot0: SIMD4(warp.columns.0, 0),
                 rot1: SIMD4(warp.columns.1, 0),
                 rot2: SIMD4(warp.columns.2, 0))

@@ -345,6 +345,7 @@ final class RoomMesh {
             let body = SCNPhysicsBody(type: .static, shape: shape)
             body.friction = 0.9
             body.restitution = 0.15
+            PhysicsMask.configureRoom(body)
             v.node.physicsBody = body
         }
         frozen = true
@@ -404,6 +405,7 @@ final class PlaneColliders {
             let body = SCNPhysicsBody(type: .static, shape: SCNPhysicsShape(geometry: box, options: nil))
             body.friction = 0.9
             body.restitution = 0.15
+            PhysicsMask.configureRoom(body)
             n.physicsBody = body
             root.addChildNode(n)
             nodes[p.identifier] = (n, ext)

@@ -293,6 +293,7 @@ final class WorldPanel {
             }
             y += rh + rowGap
         }
+        node.enumerateHierarchy { n, _ in n.castsShadow = false }
     }
 
     /// Intersect a world ray with the panel plane. Returns local point (metres) and distance.
@@ -369,6 +370,8 @@ final class WorldUIController {
         cursor.renderingOrder = 300
         cursor.isHidden = true
         root.addChildNode(cursor)
+        reticle.castsShadow = false
+        cursor.castsShadow = false
     }
 
     /// Put the panel in front of you (yaw only), at a fixed spot in the room.

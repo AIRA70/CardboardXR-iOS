@@ -22,6 +22,8 @@ class DemoBase: ObservableObject {
     func panelRows() -> [UIRow] { [] }
     /// How far below eye level the demo's panel floats (metres).
     var panelDrop: Float { 0.28 }
+    /// Show the 3D collider hand and enable grabbing physics objects.
+    var usesPhysicsHands: Bool { false }
 
     func enter() {}
     func exit() {}

@@ -20,7 +20,7 @@ struct CompositeUniforms {
     float4 intrinsics;    // fx, fy, cx, cy  (camera image pixels)
     float4 params;        // 1/passthroughZoom, passthroughOpacity, depthA, depthB
     float4 flags;         // personOcclusion, envOcclusion, hasSegmentation, hasSceneDepth
-    float4 extra;         // envDepthBias, eyeOffsetX, 0, 0
+    float4 extra;         // envDepthBias, eyeOffsetX, roomDepth, handDepth
     float4 rot0;          // camera <- render-head rotation (timewarp), columns
     float4 rot1;
     float4 rot2;
@@ -72,24 +72,45 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
     float3 dir = W * float3(t.x, t.y, -1.0);
     float2 tc = dir.xy / max(-dir.z, 1e-3f);
 
-    // Per-eye view: re-project the camera to each eye using depth. Hands use the sharper
-    // people-segmentation depth so they don't smear; the rest of the room uses LiDAR.
+    // Per-eye view, in two layers so nothing warps:
+    //  - the room is shifted as one surface at its typical distance (no per-pixel stretching);
+    //  - your hand/body is shifted by its own depth, and wins where it is in front.
+    // Background the camera couldn't see behind your hand is filled from beside the hand.
     if (fabs(eyeX) > 1e-4f) {
         float3 eyeP = W * float3(eyeX, 0.0, 0.0);
-        bool hasPeople = u.flags.z > 0.5;
-        for (int i = 0; i < 3; i++) {
-            float2 duv = saturate(float2(K.z + K.x * tc.x, K.w - K.y * tc.y) / imageSize);
-            float z = 1.5f;
-            if (hasDepth) {
-                float d = sceneDepth.sample(pnt, duv).r;
-                if (d > 0.08f) { z = d; }
+        float zBg = max(u.extra.z, 0.3f);
+        float3 Pb = eyeP + dir * (zBg / max(-dir.z, 1e-3f));
+        float2 tcBg = Pb.xy / max(-Pb.z, 1e-3f);
+        tc = tcBg;
+        float zHand = u.extra.w;
+        if (u.flags.z > 0.5 && zHand > 0.05f) {
+            float3 Ph = eyeP + dir * (zHand / max(-dir.z, 1e-3f));
+            float2 tcH = Ph.xy / max(-Ph.z, 1e-3f);
+            float2 huv = saturate(float2(K.z + K.x * tcH.x, K.w - K.y * tcH.y) / imageSize);
+            float pd = personDepth.sample(pnt, huv).r;
+            if (pd > 0.08f && pd < 2.5f) {
+                Ph = eyeP + dir * (pd / max(-dir.z, 1e-3f));
+                tcH = Ph.xy / max(-Ph.z, 1e-3f);
+                huv = saturate(float2(K.z + K.x * tcH.x, K.w - K.y * tcH.y) / imageSize);
             }
-            if (hasPeople && segmentation.sample(pnt, duv).r > 0.5f) {
-                float pd = personDepth.sample(pnt, duv).r;
-                if (pd > 0.08f) { z = pd; }
+            if (segmentation.sample(pnt, huv).r > 0.5f) {
+                tc = tcH;
+            } else {
+                float2 buv = saturate(float2(K.z + K.x * tcBg.x, K.w - K.y * tcBg.y) / imageSize);
+                if (segmentation.sample(pnt, buv).r > 0.5f) {
+                    // Disoccluded background: step away from the hand along the parallax direction.
+                    float2 step = (tcBg - tcH);
+                    float len = length(step);
+                    step = (len > 1e-5f) ? step / len : float2(sign(eyeX), 0.0);
+                    float2 best = tcBg;
+                    for (int k = 1; k <= 6; k++) {
+                        float2 cand = tcBg + step * (0.02f * float(k));
+                        float2 cuvk = saturate(float2(K.z + K.x * cand.x, K.w - K.y * cand.y) / imageSize);
+                        if (segmentation.sample(pnt, cuvk).r < 0.5f) { best = cand; break; }
+                    }
+                    tc = best;
+                }
             }
-            float3 P = eyeP + dir * (z / max(-dir.z, 1e-3f));
-            tc = P.xy / max(-P.z, 1e-3f);
         }
     }
 
@@ -105,7 +126,9 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
 
     // Camera: sharp normally, frosted (blurred) behind translucent glass panels.
     float3 cam;
-    if (v.a > 0.03f && v.a < 0.97f) {
+    // (Only bright translucent surfaces are glass; dark ones are shadows and stay sharp.)
+    float lum = dot(v.rgb, float3(0.299, 0.587, 0.114)) / max(v.a, 1e-3f);
+    if (v.a > 0.03f && v.a < 0.97f && lum > 0.25f) {
         float3 acc = float3(0.0);
         float r = 0.014f;
         for (int i = 0; i < 12; i++) {

@@ -49,6 +49,7 @@ final class XRCore: ObservableObject {
     let sunLight = SCNNode()
     let roomMesh = RoomMesh()
     let planeColliders = PlaneColliders()
+    let physicsHand = PhysicsHand()
     let handVisuals = HandVisuals()
     let hands = HandTracker()
     private let gyro = GyroHistory()
@@ -85,6 +86,7 @@ final class XRCore: ObservableObject {
 
     // MARK: Demos
     lazy var ui = WorldUIController(core: self)
+    lazy var grab = GrabSystem(core: self)
     lazy var lobby = LobbyDemo(core: self)
     lazy var cubes = CubeSandboxDemo(core: self)
     lazy var paint = PaintDemo(core: self)
@@ -108,10 +110,12 @@ final class XRCore: ObservableObject {
     init() {
         scene.background.contents = UIColor.clear
         scene.physicsWorld.gravity = SCNVector3(0, -9.8, 0)
-        scene.physicsWorld.timeStep = 1.0 / 60.0
+        scene.physicsWorld.timeStep = 1.0 / 120.0
         scene.rootNode.addChildNode(contentRoot)
         scene.rootNode.addChildNode(roomMesh.root)
         scene.rootNode.addChildNode(planeColliders.root)
+        scene.rootNode.addChildNode(physicsHand.root)
+        scene.physicsWorld.contactDelegate = physicsHand
         scene.rootNode.addChildNode(handVisuals.root)
         scene.rootNode.addChildNode(headNode)
         for n in [eyeL, eyeR, eyeMono] {
@@ -200,6 +204,7 @@ final class XRCore: ObservableObject {
     func open(_ id: DemoID) {
         guard id != currentDemo else { return }
         let old = activeDemo
+        grab.releaseAll()
         old.exit()
         old.root.removeFromParentNode()
         currentDemo = id
@@ -302,6 +307,9 @@ final class XRCore: ObservableObject {
         hands.submit(frame: frame, wantMask: false, maskMaxDepth: 1.0)
         let events = hands.update(now: frame.timestamp)
         handVisuals.update(hands: hands.hands, show: settings.showJoints, cameraPosition: head.translation)
+        physicsHand.enabled = activeDemo.usesPhysicsHands
+        physicsHand.update(hands: hands.hands, holding: grab.holding, cameraPosition: cameraTransform.translation, dt: dt)
+        grab.update(dt: dt)
         if hands.anyVisible { lastHandSeen = frame.timestamp }
 
         trackingState = frame.camera.trackingState
@@ -556,8 +564,9 @@ final class XRCore: ObservableObject {
     private func updateMeshAppearance() {
         let scanningView = roomState == .scanning && currentDemo == .lobby
         roomMesh.setAppearance(settings.showMesh || scanningView ? .debug : (settings.realShadows ? .shadows : .invisible))
-        let shadows = settings.realShadows && activeDemo.usesRoomMesh
-        planeColliders.shadows = shadows
+        let shadows = settings.realShadows && activeDemo.usesRoomMesh && roomState == .ready
+        // Shadows land on the scanned room mesh; detected surfaces only catch them if there is no mesh.
+        planeColliders.shadows = shadows && roomMesh.count == 0
         if sunLight.light?.castsShadow != shadows { sunLight.light?.castsShadow = shadows }
     }
 
@@ -572,16 +581,22 @@ final class XRCore: ObservableObject {
     }
 
     /// LiDAR safety: if an obstacle is very close while the view is not see-through, fade passthrough in.
+    /// Typical distance of the room and of your hand, for the per-eye passthrough layers.
+    private(set) var roomDepth: Float = 1.5
+    private(set) var handDepth: Float = 0
+
+    /// One pass over the LiDAR + people-depth maps: room/hand distances and the safety fade.
     private func updateSafety(_ frame: ARFrame) {
         var target: Float = 0
-        if settings.safetyPassthrough, activeDemo.passthroughOpacity < 0.9, let depth = frame.sceneDepth?.depthMap {
+        var room: [Float] = []
+        var hand: [Float] = []
+        var close = 0, total = 0
+        if let depth = frame.sceneDepth?.depthMap {
             let seg = frame.segmentationBuffer
-            CVPixelBufferLockBaseAddress(depth, .readOnly)
-            if let seg { CVPixelBufferLockBaseAddress(seg, .readOnly) }
-            defer {
-                CVPixelBufferUnlockBaseAddress(depth, .readOnly)
-                if let seg { CVPixelBufferUnlockBaseAddress(seg, .readOnly) }
-            }
+            let pdep = frame.estimatedDepthData
+            let bufs = [depth, seg, pdep].compactMap { $0 }
+            bufs.forEach { CVPixelBufferLockBaseAddress($0, .readOnly) }
+            defer { bufs.forEach { CVPixelBufferUnlockBaseAddress($0, .readOnly) } }
             if let base = CVPixelBufferGetBaseAddress(depth) {
                 let w = CVPixelBufferGetWidth(depth), h = CVPixelBufferGetHeight(depth)
                 let bpr = CVPixelBufferGetBytesPerRow(depth)
@@ -589,21 +604,46 @@ final class XRCore: ObservableObject {
                 let sw = seg.map { CVPixelBufferGetWidth($0) } ?? 1
                 let sh = seg.map { CVPixelBufferGetHeight($0) } ?? 1
                 let sbpr = seg.map { CVPixelBufferGetBytesPerRow($0) } ?? 1
-                var close = 0, total = 0
-                for y in stride(from: h / 5, to: h * 4 / 5, by: 6) {
-                    for x in stride(from: w / 5, to: w * 4 / 5, by: 6) {
+                let pbase = pdep.flatMap { CVPixelBufferGetBaseAddress($0) }
+                let pw = pdep.map { CVPixelBufferGetWidth($0) } ?? 1
+                let ph = pdep.map { CVPixelBufferGetHeight($0) } ?? 1
+                let pbpr = pdep.map { CVPixelBufferGetBytesPerRow($0) } ?? 1
+                for y in stride(from: 4, to: h - 4, by: 6) {
+                    for x in stride(from: 4, to: w - 4, by: 6) {
+                        let central = x > w / 5 && x < w * 4 / 5 && y > h / 5 && y < h * 4 / 5
                         if let sbase {
                             let sx = x * sw / w, sy = y * sh / h
-                            if sbase.load(fromByteOffset: sy * sbpr + sx, as: UInt8.self) > 127 { continue } // your own hand
+                            if sbase.load(fromByteOffset: sy * sbpr + sx, as: UInt8.self) > 127 {
+                                if let pbase {
+                                    let px = min(pw - 1, x * pw / w), py = min(ph - 1, y * ph / h)
+                                    let z = pbase.load(fromByteOffset: py * pbpr + px * 4, as: Float32.self)
+                                    if z > 0.08 && z < 2.5 { hand.append(z) }
+                                }
+                                continue
+                            }
                         }
                         let z = base.load(fromByteOffset: y * bpr + x * 4, as: Float32.self)
-                        total += 1
-                        if z > 0.05 && z < 0.55 { close += 1 }
+                        guard z > 0.05 else { continue }
+                        room.append(z)
+                        if central {
+                            total += 1
+                            if z < 0.55 { close += 1 }
+                        }
                     }
                 }
-                if total > 0 && Float(close) / Float(total) > 0.18 { target = 0.85 }
             }
         }
+        if !room.isEmpty {
+            room.sort()
+            roomDepth += (room[room.count / 2] - roomDepth) * 0.15
+        }
+        if hand.isEmpty { handDepth = 0 }
+        else {
+            hand.sort()
+            let m = hand[hand.count / 2]
+            handDepth = handDepth == 0 ? m : handDepth + (m - handDepth) * 0.5
+        }
+        if settings.safetyPassthrough, activeDemo.passthroughOpacity < 0.9, total > 0, Float(close) / Float(total) > 0.18 { target = 0.85 }
         safetyFade += (target - safetyFade) * 0.25
         let limited: Bool
         if case .normal = frame.camera.trackingState { limited = false } else { limited = true }
@@ -629,13 +669,23 @@ final class XRCore: ObservableObject {
     }
 
     /// A random spot on a real surface in the scanned room (for dropping things in), else in front of you.
-    func randomSpawnPoint() -> SIMD3<Float> {
+    func randomSpawnPoint(maxDistance: Float = 1.5) -> SIMD3<Float> {
         let head = headPosition
         let planes = (session.currentFrame?.anchors ?? []).compactMap { $0 as? ARPlaneAnchor }.filter {
             $0.alignment == .horizontal && $0.planeExtent.width * $0.planeExtent.height > 0.08
                 && simd_distance($0.transform.translation, head) < 4 && $0.transform.translation.y < head.y - 0.2
         }
-        if !planes.isEmpty {
+        // Try a few random spots on real surfaces that are within reach.
+        for _ in 0..<30 where !planes.isEmpty {
+            let p = planes.randomElement()!
+            let e = p.planeExtent
+            var local = SIMD3<Float>(Float.random(in: -0.45...0.45) * e.width, 0, Float.random(in: -0.45...0.45) * e.height)
+            local = simd_quatf(angle: e.rotationOnYAxis, axis: SIMD3<Float>(0, 1, 0)).act(local) + p.center
+            let w = p.transform.transformPoint(local)
+            let flat = SIMD2<Float>(w.x - head.x, w.z - head.z)
+            if simd_length(flat) < maxDistance && simd_length(flat) > 0.25 { return w + SIMD3<Float>(0, 0.35, 0) }
+        }
+        if !planes.isEmpty && maxDistance > 3 {
             let areas = planes.map { $0.planeExtent.width * $0.planeExtent.height }
             var pick = Float.random(in: 0..<areas.reduce(0, +))
             var chosen = planes[0]

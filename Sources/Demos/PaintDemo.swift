@@ -46,6 +46,47 @@ final class PaintStroke {
         return true
     }
 
+    private(set) var isDynamic = false
+
+    /// Turn the finished stroke into a physics object: a falling, grabbable one (dynamic) or a fixed
+    /// anchor that other objects can rest on or hang from (static). The collider is a chain of spheres
+    /// along the stroke, so it matches the shape you drew.
+    func solidify(dynamic: Bool) {
+        guard points.count >= 2 else { return }
+        let c = points.reduce(SIMD3<Float>(repeating: 0), +) / Float(points.count)
+        points = points.map { $0 - c }
+        node.simdPosition = c
+        rebuild()
+        let r = max(radius * (brush == .ribbon ? 1.4 : 1.2), 0.008)
+        var shapes: [SCNPhysicsShape] = []
+        var transforms: [NSValue] = []
+        var last: SIMD3<Float>?
+        let step = max(0.012, r)
+        for p in points {
+            if let l = last, simd_distance(l, p) < step { continue }
+            last = p
+            shapes.append(SCNPhysicsShape(geometry: SCNSphere(radius: CGFloat(r)), options: nil))
+            transforms.append(NSValue(scnMatrix4: SCNMatrix4MakeTranslation(p.x, p.y, p.z)))
+            if shapes.count >= 90 { break }
+        }
+        guard !shapes.isEmpty else { return }
+        let shape = SCNPhysicsShape(shapes: shapes, transforms: transforms)
+        let body = SCNPhysicsBody(type: dynamic ? .dynamic : .static, shape: shape)
+        body.friction = 0.7
+        body.restitution = 0.2
+        if dynamic {
+            body.mass = CGFloat(min(2.0, max(0.05, Float(shapes.count) * 0.02)))
+            body.angularDamping = 0.3
+            body.continuousCollisionDetectionThreshold = CGFloat(r)
+            PhysicsMask.configureObject(body)
+        } else {
+            PhysicsMask.configureAnchored(body)
+        }
+        node.physicsBody = body
+        node.name = "stroke"
+        isDynamic = dynamic
+    }
+
     func rebuild() {
         guard points.count >= 2 else { node.geometry = nil; return }
         let n = points.count
@@ -183,6 +224,9 @@ final class PaintDemo: DemoBase {
     @Published var sizeIndex = 1
     @Published var darkRoom = false { didSet { floorNode.isHidden = !darkRoom; core.updateCameraMasks() } }
     @Published private(set) var strokeCount = 0
+    /// When on, finished drawings drop and become grabbable objects; when off they stay fixed in the air.
+    @Published var physicsOn = false
+    private var grabbing: Set<Int> = []
 
     private var strokes: [PaintStroke] = []
     private var active: [Int: PaintStroke] = [:]
@@ -194,6 +238,7 @@ final class PaintDemo: DemoBase {
     override var passthroughOpacity: Float { darkRoom ? 0 : 1 }
     override var environmentOcclusion: Bool { !darkRoom }
     override var usesRoomMesh: Bool { !darkRoom }
+    override var usesPhysicsHands: Bool { true }
 
     override init(core: XRCore) {
         cursors = (0..<2).map { _ in
@@ -202,6 +247,7 @@ final class PaintDemo: DemoBase {
             let n = SCNNode(geometry: s)
             n.isHidden = true
             n.renderingOrder = 60
+            n.castsShadow = false
             return n
         }
         super.init(core: core)
@@ -235,10 +281,19 @@ final class PaintDemo: DemoBase {
                 tools,
                 [.button("paint.undo", "Undo", symbol: "arrow.uturn.backward") { [weak self] in self?.undo() },
                  .button("paint.clear", "Clear", symbol: "trash") { [weak self] in self?.clear() },
+                 .button("paint.physics", "Physics", symbol: physicsOn ? "checkmark.square.fill" : "square", selected: physicsOn, tint: .systemGreen) { [weak self] in self?.physicsOn.toggle() },
                  .button("paint.room", "Dark room", symbol: "moon", selected: darkRoom) { [weak self] in self?.darkRoom.toggle() }]]
     }
 
     override func update(dt: Float) {
+        // Physics drawings that fall out of the room are removed.
+        let limit = (core.floorY ?? (core.headPosition.y - 2)) - 3
+        if let idx = strokes.firstIndex(where: { $0.isDynamic && $0.node.presentation.simdWorldPosition.y < limit }) {
+            core.grab.forget(strokes[idx].node)
+            strokes[idx].node.removeFromParentNode()
+            strokes.remove(at: idx)
+            strokeCount = strokes.count
+        }
         let fy = core.floorY ?? (core.headPosition.y - 1.5)
         floorNode.simdPosition = SIMD3<Float>(core.headPosition.x, fy, core.headPosition.z)
         for h in core.hands.hands {
@@ -274,14 +329,27 @@ final class PaintDemo: DemoBase {
     private func finish(_ key: Int) {
         guard let s = active.removeValue(forKey: key) else { return }
         if s.points.count < 2 { s.node.removeFromParentNode(); return }
-        s.rebuild()
+        s.solidify(dynamic: physicsOn)
         strokes.append(s)
         strokeCount = strokes.count
     }
 
-    override func pinchBegan(_ hand: TrackedHand) { begin(hand.index, at: hand.pinchPoint) }
-    override func pinchMoved(_ hand: TrackedHand) { extend(hand.index, to: hand.pinchPoint) }
-    override func pinchEnded(_ hand: TrackedHand) { finish(hand.index) }
+    private var dynamicNodes: [SCNNode] { strokes.filter { $0.isDynamic }.map { $0.node } }
+
+    // Pinch on a physics drawing grabs it; pinch anywhere else paints.
+    override func pinchBegan(_ hand: TrackedHand) {
+        if core.grab.pinchBegan(hand, candidates: dynamicNodes, allowFar: false) {
+            grabbing.insert(hand.index)
+        } else {
+            begin(hand.index, at: hand.pinchPoint)
+        }
+    }
+    override func pinchMoved(_ hand: TrackedHand) {
+        if !grabbing.contains(hand.index) { extend(hand.index, to: hand.pinchPoint) }
+    }
+    override func pinchEnded(_ hand: TrackedHand) {
+        if grabbing.remove(hand.index) != nil { core.grab.pinchEnded(hand.index) } else { finish(hand.index) }
+    }
 
     // Finger painting on the screen in phone AR mode: paints 35 cm in front of the phone.
     override func touchBegan(origin: SIMD3<Float>, direction: SIMD3<Float>) { begin(touchKey, at: origin + direction * 0.35) }
@@ -290,11 +358,14 @@ final class PaintDemo: DemoBase {
 
     func undo() {
         guard let s = strokes.popLast() else { return }
+        core.grab.forget(s.node)
         s.node.removeFromParentNode()
         strokeCount = strokes.count
     }
 
     func clear() {
+        core.grab.releaseAll()
+        grabbing.removeAll()
         strokes.forEach { $0.node.removeFromParentNode() }
         strokes.removeAll()
         strokeCount = 0
