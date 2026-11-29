@@ -21,10 +21,24 @@ struct CompositeUniforms {
     float4 params;        // 1/passthroughZoom, passthroughOpacity, depthA, depthB
     float4 flags;         // personOcclusion, envOcclusion, hasSegmentation, hasSceneDepth
     float4 extra;         // envDepthBias, eyeOffsetX, roomDepth, handDepth
-    float4 rot0;          // camera <- render-head rotation (timewarp), columns
+    float4 rot0;          // camera <- render-head rotation (timewarp), columns; rot0.w = eye depth offset
     float4 rot1;
     float4 rot2;
 };
+
+struct GlassUniforms {
+    float4x4 headToPanel;   // head space -> panel local (metres, panel in z = 0)
+    float4 panel;           // halfW, halfH, cornerRadius, enabled
+    float4 handle;          // grab bar: cx, cy, halfW, halfH
+    float4 info;            // itemCount, hoverIndex, 0, 0
+    float4 items[48];       // cx, cy, halfW, halfH (panel local)
+    float4 tints[48];       // rgb, amount
+};
+
+static inline float sdRoundBox(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
 
 static inline float3 srgbToLinear(float3 c) {
     float3 lo = c / 12.92;
@@ -68,7 +82,9 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
                                   texture2d<float> segmentation [[texture(4)]],
                                   texture2d<float> personDepth [[texture(5)]],
                                   texture2d<float> sceneDepth [[texture(6)]],
-                                  constant CompositeUniforms &u [[buffer(0)]]) {
+                                  texture2d<float> uiColor [[texture(7)]],
+                                  constant CompositeUniforms &u [[buffer(0)]],
+                                  constant GlassUniforms &g [[buffer(1)]]) {
     constexpr sampler lin(address::clamp_to_edge, filter::linear);
     constexpr sampler pnt(address::clamp_to_edge, filter::nearest);
 
@@ -157,22 +173,25 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
     float vd = (fabs(den) < 1e-7f) ? 1e6f : u.params.w / den;
     if (vd <= 0.0f || vz >= 0.999999f) { vd = 1e6f; }
 
+    // Occlusion, per point: take the 3D point this eye sees on the virtual object, project that exact
+    // point into the camera image, and cut it only if your hand (people depth) or a real surface (LiDAR)
+    // is in front of it there. This keeps the mask aligned in both eyes.
+    float3 eyeOff = W * float3(eyeX, 0.0, u.rot0.w);
     float occ = 0.0;
-    float segHere = (hasPeople && inside1 > 0.5) ? softSeg(segmentation, lin, cuv1) : 0.0f;
-    if (u.flags.x > 0.5 && segHere > 0.001f) {
-        float pd = personDepth.sample(pnt, cuv1).r;
-        if (pd > 0.01) {
-            float inFront = smoothstep(-0.03, 0.05, vd - pd);
-            occ = max(occ, segHere * inFront);
+    if (vd < 1e5f) {
+        float3 Pv = eyeOff + dir * vd;
+        float zv = max(-Pv.z, 1e-3f);
+        float2 tv = Pv.xy / zv;
+        float2 vuv = float2(K.z + K.x * tv.x, K.w - K.y * tv.y) / imageSize;
+        bool vin = vuv.x >= 0.0 && vuv.x <= 1.0 && vuv.y >= 0.0 && vuv.y <= 1.0;
+        float segV = (hasPeople && vin) ? softSeg(segmentation, lin, vuv) : 0.0f;
+        if (u.flags.x > 0.5 && segV > 0.001f) {
+            float pd = personDepth.sample(pnt, vuv).r;
+            if (pd > 0.01) { occ = max(occ, segV * smoothstep(-0.02, 0.03, zv - pd)); }
         }
-    }
-    // Real room surfaces (LiDAR). Your hand is excluded here: its LiDAR depth is coarse and lags,
-    // which made blocky cut-outs; the smooth body mask above handles the hand.
-    if (u.flags.y > 0.5 && hasDepth && inside1 > 0.5) {
-        float sd = sceneDepth.sample(pnt, cuv1).r;
-        if (sd > 0.05) {
-            float inFront = smoothstep(u.extra.x - 0.02, u.extra.x + 0.08, vd - sd);
-            occ = max(occ, inFront * (1.0f - segHere));
+        if (u.flags.y > 0.5 && hasDepth && vin) {
+            float sd = sceneDepth.sample(pnt, vuv).r;
+            if (sd > 0.05) { occ = max(occ, smoothstep(u.extra.x - 0.02, u.extra.x + 0.08, zv - sd) * (1.0f - segV)); }
         }
     }
     float keep = 1.0 - occ;
@@ -181,7 +200,88 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
     // virtual scenes, so you always see your own hands.
     float camVisible = max(u.params.y, occ);
     float3 rgb = cam * camVisible * (1.0 - a) + v.rgb * keep;
+
+    // ---- Liquid glass panel (ray-traced rounded slab, visible from both sides) ----
+    float4 ui = uiColor.sample(lin, uv);
+    float uiKeep = 1.0f;
+    if (g.panel.w > 0.5f) {
+        float3 ro = float3(eyeX, 0.0, u.rot0.w);
+        float3 rd = float3(t.x, t.y, -1.0);
+        float4 o4 = g.headToPanel * float4(ro, 1.0);
+        float4 d4 = g.headToPanel * float4(rd, 0.0);
+        if (fabs(d4.z) > 1e-6f) {
+            float sp = -o4.z / d4.z;                  // eye-space depth of the panel at this pixel
+            if (sp > 0.02f && sp < vd + 0.005f) {
+                float2 p = o4.xy + d4.xy * sp;
+                float dP = sdRoundBox(p, g.panel.xy, g.panel.z);
+                float dH = sdRoundBox(p - g.handle.xy, g.handle.zw, g.handle.w);
+                float dS = min(dP, dH);
+                if (dS < 0.002f) {
+                    // Your hand in front of the glass cuts it (same per-point test).
+                    float3 Pg = eyeOff + dir * sp;
+                    float zg = max(-Pg.z, 1e-3f);
+                    float2 gv = float2(K.z + K.x * Pg.x / zg, K.w - K.y * Pg.y / zg) / imageSize;
+                    float handG = 0.0f;
+                    if (hasPeople && u.flags.x > 0.5 && gv.x >= 0.0 && gv.x <= 1.0 && gv.y >= 0.0 && gv.y <= 1.0) {
+                        float sg = softSeg(segmentation, lin, gv);
+                        float pd = personDepth.sample(pnt, gv).r;
+                        if (pd > 0.01) { handG = sg * smoothstep(-0.02, 0.03, zg - pd); }
+                    }
+                    uiKeep = 1.0f - handG;
+
+                    float e = 0.0008f;
+                    float dPx = min(sdRoundBox(p + float2(e, 0.0), g.panel.xy, g.panel.z), sdRoundBox(p + float2(e, 0.0) - g.handle.xy, g.handle.zw, g.handle.w));
+                    float dPy = min(sdRoundBox(p + float2(0.0, e), g.panel.xy, g.panel.z), sdRoundBox(p + float2(0.0, e) - g.handle.xy, g.handle.zw, g.handle.w));
+                    float2 grad = float2(dPx - dS, dPy - dS) / e;
+                    float inside = 1.0f - smoothstep(-0.0006f, 0.0006f, dS);
+                    float bevel = 1.0f - smoothstep(0.0f, 0.016f, -dS);   // 1 at the rim, 0 in the middle
+                    // Refraction: the rim bends what's behind it, like the thick edge of a lens.
+                    float2 tr = t - grad * bevel * bevel * 0.05f;
+                    float3 dr = W * float3(tr.x, tr.y, -1.0);
+                    float2 tcr = dr.xy / max(-dr.z, 1e-3f);
+                    float2 cr = float2(K.z + K.x * tcr.x * invZoom, K.w - K.y * tcr.y * invZoom) / imageSize;
+                    float3 acc = float3(0.0);
+                    for (int i = 0; i < 10; i++) {
+                        float ang = float(i) * 0.6283185f;
+                        float rr = (i % 2 == 0) ? 0.011f : 0.0055f;
+                        acc += cameraLinear(camY, camCbCr, lin, cr + float2(cos(ang), sin(ang) * 1.33f) * rr);
+                    }
+                    float3 behind = (acc / 10.0f) * u.params.y;
+                    float2 uvr = float2((tr.x / u.tanAndImage.x + 1.0f) * 0.5f, (1.0f - tr.y / u.tanAndImage.y) * 0.5f);
+                    float4 vr = virtualColor.sample(lin, uvr);
+                    behind = behind * (1.0f - vr.a) + vr.rgb;
+                    float3 glass = behind * 0.9f + float3(0.045f);
+                    // Buttons are smaller glass pills inside the slab.
+                    int count = int(g.info.x);
+                    int hover = int(g.info.y);
+                    for (int k = 0; k < count && k < 48; k++) {
+                        float4 it = g.items[k];
+                        float r = min(it.z, it.w);
+                        float dI = sdRoundBox(p - it.xy, it.zw, r);
+                        if (dI < 0.0015f) {
+                            float inI = 1.0f - smoothstep(-0.0005f, 0.0005f, dI);
+                            float bI = 1.0f - smoothstep(0.0f, 0.006f, -dI);
+                            float4 tint = g.tints[k];
+                            float3 pill = glass + float3(0.05f) + ((k == hover) ? float3(0.12f) : float3(0.0f));
+                            pill = mix(pill, pill * 0.55f + tint.rgb * 0.5f, tint.a);
+                            pill += float3(0.22f) * bI * bI;
+                            glass = mix(glass, pill, inI);
+                        }
+                    }
+                    // Rim light (key light from the top left) and a crisp edge line.
+                    float2 ng = (length(grad) > 1e-4f) ? normalize(grad) : float2(0.0, 1.0);
+                    float key = 0.35f + 0.65f * saturate(dot(ng, normalize(float2(-0.55, 0.85))));
+                    glass += float3(0.55f) * pow(bevel, 3.0f) * key;
+                    glass += float3(0.25f) * (1.0f - smoothstep(0.0f, 0.0012f, fabs(dS + 0.0007f)));
+                    rgb = mix(rgb, glass, inside * uiKeep);
+                }
+            }
+        }
+    }
+    // Panel content (icons, text) on top of the glass.
+    rgb = rgb * (1.0f - ui.a * uiKeep) + ui.rgb * uiKeep;
     return float4(rgb, 1.0);
+
 }
 
 struct DistortUniforms {

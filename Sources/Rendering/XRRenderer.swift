@@ -37,6 +37,8 @@ final class XRRenderer: NSObject, MTKViewDelegate {
     private struct EyeTarget {
         let color: MTLTexture
         let depth: MTLTexture
+        let uiColor: MTLTexture
+        let uiDepth: MTLTexture
         let output: MTLTexture?
     }
     private var targets: [EyeTarget] = []
@@ -157,7 +159,8 @@ final class XRRenderer: NSObject, MTKViewDelegate {
             dd.usage = [.renderTarget, .shaderRead]
             dd.storageMode = .private
             let out: MTLTexture? = stereo ? device.makeTexture(descriptor: cd) : nil
-            return EyeTarget(color: device.makeTexture(descriptor: cd)!, depth: device.makeTexture(descriptor: dd)!, output: out)
+            return EyeTarget(color: device.makeTexture(descriptor: cd)!, depth: device.makeTexture(descriptor: dd)!,
+                             uiColor: device.makeTexture(descriptor: cd)!, uiDepth: device.makeTexture(descriptor: dd)!, output: out)
         }
     }
 
@@ -248,6 +251,7 @@ final class XRRenderer: NSObject, MTKViewDelegate {
                           SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z))
         }
         let warp = upper(frame.camera.transform).transpose * upper(core.headTransform)
+        let glass = core.ui.glassUniforms(headTransform: core.headTransform)
 
         for (i, eye) in eyes.enumerated() {
             let t = targets[i]
@@ -267,6 +271,22 @@ final class XRRenderer: NSObject, MTKViewDelegate {
             scn.render(atTime: now, viewport: CGRect(x: 0, y: 0, width: t.color.width, height: t.color.height),
                        commandBuffer: cb, passDescriptor: rpd)
 
+            // Panel icons/text render in their own layer so the glass can sit between world and UI.
+            let worldMask = eye.camera?.categoryBitMask ?? Category.base
+            eye.camera?.categoryBitMask = Category.ui
+            let upd = MTLRenderPassDescriptor()
+            upd.colorAttachments[0].texture = t.uiColor
+            upd.colorAttachments[0].loadAction = .clear
+            upd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            upd.colorAttachments[0].storeAction = .store
+            upd.depthAttachment.texture = t.uiDepth
+            upd.depthAttachment.loadAction = .clear
+            upd.depthAttachment.clearDepth = 1.0
+            upd.depthAttachment.storeAction = .dontCare
+            scn.render(atTime: now, viewport: CGRect(x: 0, y: 0, width: t.uiColor.width, height: t.uiColor.height),
+                       commandBuffer: cb, passDescriptor: upd)
+            eye.camera?.categoryBitMask = worldMask
+
             // 2. Composite with passthrough and occlusion.
             let out = MTLRenderPassDescriptor()
             out.colorAttachments[0].texture = layout.stereo ? t.output : drawable.texture
@@ -281,6 +301,8 @@ final class XRRenderer: NSObject, MTKViewDelegate {
             enc.setFragmentTexture(seg?.0 ?? dummyR8, index: 4)
             enc.setFragmentTexture(pdepth?.0 ?? dummyR32, index: 5)
             enc.setFragmentTexture(sdepth?.0 ?? dummyR32, index: 6)
+            enc.setFragmentTexture(t.uiColor, index: 7)
+            enc.setFragmentBytes(glass, length: glass.count * MemoryLayout<Float>.stride, index: 1)
             let zoom = layout.stereo ? max(0.5, s.passthroughZoom) : 1
             var u = CompositeUniforms(
                 tanAndImage: SIMD4(layout.eyeTan.x, layout.eyeTan.y, imgSize.x, imgSize.y),
@@ -291,7 +313,7 @@ final class XRRenderer: NSObject, MTKViewDelegate {
                              (seg != nil && pdepth != nil) ? 1 : 0,
                              sdepth != nil ? 1 : 0),
                 extra: SIMD4(0.03, layout.stereo ? (i == 0 ? -s.ipd / 2 : s.ipd / 2) : 0, core.roomDepth, core.handDepth),
-                rot0: SIMD4(warp.columns.0, 0),
+                rot0: SIMD4(warp.columns.0, s.eyeDepth),
                 rot1: SIMD4(warp.columns.1, 0),
                 rot2: SIMD4(warp.columns.2, 0))
             enc.setFragmentBytes(&u, length: MemoryLayout<CompositeUniforms>.stride, index: 0)

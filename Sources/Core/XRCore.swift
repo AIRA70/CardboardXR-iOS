@@ -111,7 +111,7 @@ final class XRCore: ObservableObject {
     init() {
         scene.background.contents = UIColor.clear
         scene.physicsWorld.gravity = SCNVector3(0, -9.8, 0)
-        scene.physicsWorld.timeStep = 1.0 / 120.0
+        scene.physicsWorld.timeStep = 1.0 / 180.0
         scene.rootNode.addChildNode(contentRoot)
         scene.rootNode.addChildNode(roomMesh.root)
         scene.rootNode.addChildNode(planeColliders.root)
@@ -307,8 +307,9 @@ final class XRCore: ObservableObject {
         // The on-screen UI is never masked (only the 3D panels are, by the compositor), so no 2D mask.
         hands.submit(frame: frame, wantMask: false, maskMaxDepth: 1.0)
         let events = hands.update(now: frame.timestamp)
-        handVisuals.update(hands: hands.hands, show: settings.showJoints, cameraPosition: head.translation)
+        handVisuals.update(hands: hands.hands, show: settings.showJoints && !activeDemo.usesPhysicsHands, cameraPosition: head.translation)
         physicsHand.enabled = activeDemo.usesPhysicsHands
+        physicsHand.showVisuals = settings.showJoints
         physicsHand.update(hands: hands.hands, holding: grab.holding, cameraPosition: cameraTransform.translation, dt: dt)
         grab.update(dt: dt)
         if hands.anyVisible { lastHandSeen = frame.timestamp }
@@ -437,8 +438,15 @@ final class XRCore: ObservableObject {
             case .pinchMoved:
                 if !uiPinch[e.hand] { activeDemo.pinchMoved(hand) }
             case .pinchEnded:
-                if !uiPinch[e.hand] { activeDemo.pinchEnded(hand) }
+                if ui.handlePinchEnded(hand) {
+                } else if !uiPinch[e.hand] { activeDemo.pinchEnded(hand) }
                 uiPinch[e.hand] = false
+            case .gripBegan:
+                activeDemo.gripBegan(hand)
+            case .gripMoved:
+                activeDemo.gripMoved(hand)
+            case .gripEnded:
+                activeDemo.gripEnded(hand)
             case .palmSummon:
                 ui.summon()
             }
@@ -455,15 +463,16 @@ final class XRCore: ObservableObject {
             touchOnPanel = false
             if settings.mode == .handheld {
                 let r = screenRay(p)
-                touchOnPanel = ui.panel.intersect(origin: r.0, direction: r.1) != nil
+                touchOnPanel = ui.touchBegan(origin: r.0, direction: r.1)
                 if !touchOnPanel { activeDemo.touchBegan(origin: r.0, direction: r.1) }
             }
             return
         }
         touchTravelled = max(touchTravelled, hypot(p.x - touchStart.x, p.y - touchStart.y))
-        if settings.mode == .handheld && !touchOnPanel {
+        if settings.mode == .handheld {
             let r = screenRay(p)
-            activeDemo.touchMoved(origin: r.0, direction: r.1)
+            if touchOnPanel { ui.touchMoved(origin: r.0, direction: r.1) }
+            else { activeDemo.touchMoved(origin: r.0, direction: r.1) }
         }
     }
 
@@ -474,7 +483,7 @@ final class XRCore: ObservableObject {
         if settings.mode == .handheld {
             let r = screenRay(p)
             if touchOnPanel {
-                if isTap { _ = ui.handleTap(origin: r.0, direction: r.1) }
+                ui.touchEnded(origin: r.0, direction: r.1, isTap: isTap)
             } else {
                 activeDemo.touchEnded(origin: r.0, direction: r.1)
                 if isTap { activeDemo.trigger(origin: r.0, direction: r.1) }

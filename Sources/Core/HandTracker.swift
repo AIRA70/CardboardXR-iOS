@@ -288,6 +288,10 @@ struct TrackedHand {
     var palm = SIMD3<Float>(repeating: 0)
     var palmVelocity = SIMD3<Float>(repeating: 0)
     var isOpenPalm = false
+    /// Whole-hand grab (fist / all fingers closed).
+    var isGripping = false
+    /// Palm orientation: x across the knuckles, y = palm normal, z along the hand.
+    var palmRotation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     var lastSeen: TimeInterval = 0
 
     func joint(_ j: HandJoint) -> SIMD3<Float> { joints[j.rawValue] }
@@ -297,7 +301,7 @@ struct TrackedHand {
     var strikePoints: [SIMD3<Float>] { [palm, joint(.indexTip), joint(.middleTip), joint(.ringTip), joint(.thumbTip)] }
 }
 
-enum HandEventKind { case pinchBegan, pinchMoved, pinchEnded, palmSummon }
+enum HandEventKind { case pinchBegan, pinchMoved, pinchEnded, gripBegan, gripMoved, gripEnded, palmSummon }
 
 struct HandEvent {
     let hand: Int
@@ -408,6 +412,30 @@ final class HandTracker {
             } else {
                 palmHold[slot] = min(0, palmHold[slot] + dt)
             }
+            // Palm frame (for holding things and the palm collider).
+            let acrossRaw = hand.joint(.indexMCP) - hand.joint(.littleMCP)
+            let alongRaw = hand.joint(.middleMCP) - hand.joint(.wrist)
+            if simd_length(acrossRaw) > 1e-3 && simd_length(alongRaw) > 1e-3 {
+                let along = simd_normalize(alongRaw)
+                let normal = simd_normalize(simd_cross(simd_normalize(acrossRaw), along))
+                let x = simd_normalize(simd_cross(along, normal))
+                let m = simd_float3x3(x, normal, simd_cross(x, normal))
+                let q = simd_quatf(m)
+                hand.palmRotation = hand.visible ? simd_slerp(hand.palmRotation, q, 0.6) : q
+            }
+
+            // Grip: most fingertips folded back towards the wrist (image-space ratios are robust).
+            let curl: [Float] = [(HandJoint.indexTip, HandJoint.indexMCP), (.middleTip, .middleMCP), (.ringTip, .ringMCP), (.littleTip, .littleMCP)].map {
+                simd_distance(hand.image($0.0), w) / max(1, simd_distance(hand.image($0.1), w))
+            }
+            let wasGripping = hand.isGripping
+            if !wasGripping {
+                if curl.filter({ $0 < 1.3 }).count >= 3 && curl[1] < 1.35 { hand.isGripping = true }
+            } else if curl.filter({ $0 < 1.5 }).count <= 1 {
+                hand.isGripping = false
+            }
+            if hand.isGripping && !wasGripping { pendingEvents.append(HandEvent(hand: slot, kind: .gripBegan)) }
+            if !hand.isGripping && wasGripping { pendingEvents.append(HandEvent(hand: slot, kind: .gripEnded)) }
             hands[slot] = hand
         }
     }
@@ -419,11 +447,14 @@ final class HandTracker {
         for slot in 0..<2 where hands[slot].visible {
             if now - hands[slot].lastSeen > 0.3 {
                 if hands[slot].isPinching { events.append(HandEvent(hand: slot, kind: .pinchEnded)) }
+                if hands[slot].isGripping { events.append(HandEvent(hand: slot, kind: .gripEnded)) }
                 hands[slot].visible = false
                 hands[slot].isPinching = false
+                hands[slot].isGripping = false
                 hands[slot].isOpenPalm = false
-            } else if hands[slot].isPinching {
-                events.append(HandEvent(hand: slot, kind: .pinchMoved))
+            } else {
+                if hands[slot].isPinching { events.append(HandEvent(hand: slot, kind: .pinchMoved)) }
+                if hands[slot].isGripping { events.append(HandEvent(hand: slot, kind: .gripMoved)) }
             }
         }
         return events
