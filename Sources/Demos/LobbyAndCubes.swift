@@ -65,7 +65,7 @@ final class CubeSandboxDemo: DemoBase {
     }
 
     override func enter() {
-        core.showHint("Add cubes, then close your whole hand around one to grab it (point at a far cube and close your hand to pull it). Open your hand to throw. You can also push cubes or balance one on your flat palm.", seconds: 7)
+        core.showHint("Add cubes, then pinch one to grab it (or point at a far cube and pinch to pull it), swing it into others and let go to throw. Your 3D hand pushes cubes too.", seconds: 7)
     }
 
     override func update(dt: Float) {
@@ -73,13 +73,12 @@ final class CubeSandboxDemo: DemoBase {
         for c in cubes where c.presentation.simdWorldPosition.y < limit { remove(c) }
     }
 
-    // Close your whole hand around a cube to grab it (or point at a far cube and close your hand to pull it).
-    override func gripBegan(_ hand: TrackedHand) {
-        _ = core.grab.gripBegan(hand, candidates: cubes, allowFar: true)
+    override func pinchBegan(_ hand: TrackedHand) {
+        _ = core.grab.pinchBegan(hand, candidates: cubes, allowFar: true)
     }
 
-    override func gripEnded(_ hand: TrackedHand) {
-        core.grab.gripEnded(hand.index)
+    override func pinchEnded(_ hand: TrackedHand) {
+        core.grab.pinchEnded(hand.index)
     }
 
     /// Tap a cube (screen, or viewer button while looking at it) to flick it.
@@ -107,7 +106,7 @@ final class CubeSandboxDemo: DemoBase {
         body.restitution = 0.2
         body.angularDamping = 0.25
         body.damping = 0.05
-        body.continuousCollisionDetectionThreshold = 0.02
+        body.continuousCollisionDetectionThreshold = 0.03
         body.isAffectedByGravity = gravityOn
         PhysicsMask.configureObject(body)
         n.physicsBody = body

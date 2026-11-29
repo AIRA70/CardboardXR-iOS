@@ -174,7 +174,6 @@ enum Category {
     static let leftEye = 2
     static let rightEye = 4
     static let roomMesh = 8
-    static let ui = 32        // floating panel content (rendered in its own layer over the glass)
 }
 
 // MARK: - Math helpers

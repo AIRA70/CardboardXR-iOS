@@ -39,11 +39,39 @@ final class PaintStroke {
         node.castsShadow = brush != .glow
     }
 
+    private var smoothed: SIMD3<Float>?
+
     func add(_ p: SIMD3<Float>, head: SIMD3<Float>) -> Bool {
-        if let last = points.last, simd_distance(last, p) < 0.005 { return false }
-        points.append(p)
-        facing.append(simd_normalize(head - p))
+        // Steady the fingertip first (tracking jitter), then keep points evenly spaced.
+        let s = smoothed.map { $0 + (p - $0) * 0.35 } ?? p
+        smoothed = s
+        if let last = points.last, simd_distance(last, s) < 0.005 { return false }
+        points.append(s)
+        facing.append(simd_normalize(head - s))
         return true
+    }
+
+    /// Smooths a stroke for display: 3 relaxation passes then one Chaikin subdivision (rounded curves).
+    static func smoothPath(_ pts: [SIMD3<Float>], _ face: [SIMD3<Float>]) -> ([SIMD3<Float>], [SIMD3<Float>]) {
+        guard pts.count >= 3 else { return (pts, face) }
+        var p = pts
+        for _ in 0..<3 {
+            var q = p
+            for i in 1..<(p.count - 1) { q[i] = p[i - 1] * 0.25 + p[i] * 0.5 + p[i + 1] * 0.25 }
+            p = q
+        }
+        var outP: [SIMD3<Float>] = [p[0]]
+        var outF: [SIMD3<Float>] = [face[0]]
+        for i in 0..<(p.count - 1) {
+            let a = p[i], b = p[i + 1]
+            outP.append(a * 0.75 + b * 0.25)
+            outP.append(a * 0.25 + b * 0.75)
+            outF.append(face[i])
+            outF.append(face[i + 1])
+        }
+        outP.append(p[p.count - 1])
+        outF.append(face[face.count - 1])
+        return (outP, outF)
     }
 
     private(set) var isDynamic = false
@@ -85,30 +113,6 @@ final class PaintStroke {
         node.physicsBody = body
         node.name = "stroke"
         isDynamic = dynamic
-    }
-
-    /// Smooth the hand-tracked path: a few Laplacian passes (keeps the ends) then Chaikin subdivision,
-    /// so strokes come out as clean curves instead of jittery polylines.
-    static func smoothPath(_ pts: [SIMD3<Float>], _ face: [SIMD3<Float>]) -> ([SIMD3<Float>], [SIMD3<Float>]) {
-        guard pts.count >= 3 else { return (pts, face) }
-        var p = pts
-        for _ in 0..<3 {
-            var q = p
-            for i in 1..<(p.count - 1) { q[i] = p[i - 1] * 0.25 + p[i] * 0.5 + p[i + 1] * 0.25 }
-            p = q
-        }
-        var outP: [SIMD3<Float>] = [p[0]]
-        var outF: [SIMD3<Float>] = [face[0]]
-        for i in 0..<(p.count - 1) {
-            let a = p[i], b = p[i + 1]
-            outP.append(a * 0.75 + b * 0.25)
-            outP.append(a * 0.25 + b * 0.75)
-            outF.append(face[i])
-            outF.append(face[i + 1])
-        }
-        outP.append(p[p.count - 1])
-        outF.append(face[face.count - 1])
-        return (outP, outF)
     }
 
     func rebuild() {
@@ -361,21 +365,19 @@ final class PaintDemo: DemoBase {
 
     private var dynamicNodes: [SCNNode] { strokes.filter { $0.isDynamic }.map { $0.node } }
 
-    // Pinch paints; closing your whole hand grabs a physics drawing.
+    // Pinch on a physics drawing grabs it; pinch anywhere else paints.
     override func pinchBegan(_ hand: TrackedHand) {
-        if !grabbing.contains(hand.index) { begin(hand.index, at: hand.pinchPoint) }
+        if core.grab.pinchBegan(hand, candidates: dynamicNodes, allowFar: false) {
+            grabbing.insert(hand.index)
+        } else {
+            begin(hand.index, at: hand.pinchPoint)
+        }
     }
     override func pinchMoved(_ hand: TrackedHand) {
         if !grabbing.contains(hand.index) { extend(hand.index, to: hand.pinchPoint) }
     }
-    override func pinchEnded(_ hand: TrackedHand) { finish(hand.index) }
-
-    override func gripBegan(_ hand: TrackedHand) {
-        if active[hand.index] != nil { finish(hand.index) }
-        if core.grab.gripBegan(hand, candidates: dynamicNodes, allowFar: false) { grabbing.insert(hand.index) }
-    }
-    override func gripEnded(_ hand: TrackedHand) {
-        if grabbing.remove(hand.index) != nil { core.grab.gripEnded(hand.index) }
+    override func pinchEnded(_ hand: TrackedHand) {
+        if grabbing.remove(hand.index) != nil { core.grab.pinchEnded(hand.index) } else { finish(hand.index) }
     }
 
     // Finger painting on the screen in phone AR mode: paints 35 cm in front of the phone.

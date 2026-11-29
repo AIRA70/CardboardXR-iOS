@@ -34,11 +34,6 @@ class DemoBase: ObservableObject {
     func pinchMoved(_ hand: TrackedHand) {}
     func pinchEnded(_ hand: TrackedHand) {}
 
-    /// Whole-hand grab (close all fingers).
-    func gripBegan(_ hand: TrackedHand) {}
-    func gripMoved(_ hand: TrackedHand) {}
-    func gripEnded(_ hand: TrackedHand) {}
-
     /// Screen tap (AR mode) or Cardboard button / tap with gaze (VR mode).
     func trigger(origin: SIMD3<Float>, direction: SIMD3<Float>) {}
 

@@ -30,8 +30,6 @@ final class XRCore: ObservableObject {
     /// Starts by scanning the room; "OK" locks the scanned mesh in as the room's physics skeleton.
     @Published private(set) var roomState: RoomState = .scanning
     @Published var hint: String?
-    /// Diagnostics line shown in every mode (renderer problems, safe mode).
-    @Published var diagText: String?
     @Published private(set) var status = CoreStatus()
 
     let pointer = PointerModel()
@@ -111,11 +109,9 @@ final class XRCore: ObservableObject {
     // MARK: Setup
 
     init() {
-        Diag.start()
-        Diag.stage("XRCore.init")
         scene.background.contents = UIColor.clear
         scene.physicsWorld.gravity = SCNVector3(0, -9.8, 0)
-        scene.physicsWorld.timeStep = 1.0 / 180.0
+        scene.physicsWorld.timeStep = 1.0 / 120.0
         scene.rootNode.addChildNode(contentRoot)
         scene.rootNode.addChildNode(roomMesh.root)
         scene.rootNode.addChildNode(planeColliders.root)
@@ -164,12 +160,8 @@ final class XRCore: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
-        Diag.stage("runSession")
         runSession(reset: true)
-        Diag.stage("gyro.start")
         gyro.start()
-        Diag.stage("demo enter")
-        if Diag.safeMode { diagText = "Safe mode: last launch showed no picture. Simple renderer, no hand physics. Log: Files → On My iPhone → CardboardXR → diagnostics.txt" }
         scene.rootNode.addChildNode(ui.root)
         let d = activeDemo
         contentRoot.addChildNode(d.root)
@@ -187,13 +179,8 @@ final class XRCore: ObservableObject {
         var semantics: ARConfiguration.FrameSemantics = []
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { semantics.insert(.sceneDepth) }
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) { semantics.insert(.smoothedSceneDepth) }
-        var withPeople = semantics
-        withPeople.insert(.personSegmentationWithDepth)
-        if ARWorldTrackingConfiguration.supportsFrameSemantics(withPeople) {
-            semantics = withPeople
-        } else if semantics.isEmpty && ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentationWithDepth) {
-            semantics = [.personSegmentationWithDepth]
-        }
+        // No people segmentation: masking is off, and the phone skips that neural network every frame
+        // (hands get their depth from LiDAR instead).
         config.frameSemantics = semantics
         // 60 fps, full-resolution 4:3 camera (sharpest passthrough that still tracks at 60 Hz).
         if let fmt = ARWorldTrackingConfiguration.supportedVideoFormats
@@ -313,12 +300,10 @@ final class XRCore: ObservableObject {
 
         // Hands
         // The on-screen UI is never masked (only the 3D panels are, by the compositor), so no 2D mask.
-        Diag.stage("tick: hands")
         hands.submit(frame: frame, wantMask: false, maskMaxDepth: 1.0)
         let events = hands.update(now: frame.timestamp)
-        handVisuals.update(hands: hands.hands, show: settings.showJoints && !activeDemo.usesPhysicsHands, cameraPosition: head.translation)
-        Diag.stage("tick: physics hand")
-        physicsHand.enabled = activeDemo.usesPhysicsHands && !Diag.safeMode
+        handVisuals.update(hands: hands.hands, show: settings.showJoints, cameraPosition: head.translation)
+        physicsHand.enabled = activeDemo.usesPhysicsHands
         physicsHand.showVisuals = settings.showJoints
         physicsHand.update(hands: hands.hands, holding: grab.holding, cameraPosition: cameraTransform.translation, dt: dt)
         grab.update(dt: dt)
@@ -326,11 +311,8 @@ final class XRCore: ObservableObject {
 
         trackingState = frame.camera.trackingState
         updatePointer(now: frame.timestamp)
-        Diag.stage("tick: route")
         route(events)
-        Diag.stage("tick: ui")
         ui.tick(now: frame.timestamp)
-        Diag.stage("tick: room")
 
         // Room understanding
         if frameIndex % 12 == 0 { updateAnchors(frame) }
@@ -338,11 +320,8 @@ final class XRCore: ObservableObject {
         if frameIndex % 3 == 0 { updateSafety(frame) }
         updateMeshAppearance()
 
-        Diag.stage("tick: room build")
         stepRoomBuild()
-        Diag.stage("tick: demo \(currentDemo)")
         activeDemo.update(dt: dt)
-        Diag.stage("tick: done")
 
         // Stats
         fpsCount += 1
@@ -454,15 +433,8 @@ final class XRCore: ObservableObject {
             case .pinchMoved:
                 if !uiPinch[e.hand] { activeDemo.pinchMoved(hand) }
             case .pinchEnded:
-                if ui.handlePinchEnded(hand) {
-                } else if !uiPinch[e.hand] { activeDemo.pinchEnded(hand) }
+                if !uiPinch[e.hand] { activeDemo.pinchEnded(hand) }
                 uiPinch[e.hand] = false
-            case .gripBegan:
-                activeDemo.gripBegan(hand)
-            case .gripMoved:
-                activeDemo.gripMoved(hand)
-            case .gripEnded:
-                activeDemo.gripEnded(hand)
             case .palmSummon:
                 ui.summon()
             }
@@ -479,16 +451,15 @@ final class XRCore: ObservableObject {
             touchOnPanel = false
             if settings.mode == .handheld {
                 let r = screenRay(p)
-                touchOnPanel = ui.touchBegan(origin: r.0, direction: r.1)
+                touchOnPanel = ui.panel.intersect(origin: r.0, direction: r.1) != nil
                 if !touchOnPanel { activeDemo.touchBegan(origin: r.0, direction: r.1) }
             }
             return
         }
         touchTravelled = max(touchTravelled, hypot(p.x - touchStart.x, p.y - touchStart.y))
-        if settings.mode == .handheld {
+        if settings.mode == .handheld && !touchOnPanel {
             let r = screenRay(p)
-            if touchOnPanel { ui.touchMoved(origin: r.0, direction: r.1) }
-            else { activeDemo.touchMoved(origin: r.0, direction: r.1) }
+            activeDemo.touchMoved(origin: r.0, direction: r.1)
         }
     }
 
@@ -499,7 +470,7 @@ final class XRCore: ObservableObject {
         if settings.mode == .handheld {
             let r = screenRay(p)
             if touchOnPanel {
-                ui.touchEnded(origin: r.0, direction: r.1, isTap: isTap)
+                if isTap { _ = ui.handleTap(origin: r.0, direction: r.1) }
             } else {
                 activeDemo.touchEnded(origin: r.0, direction: r.1)
                 if isTap { activeDemo.trigger(origin: r.0, direction: r.1) }
@@ -789,9 +760,7 @@ final class XRCore: ObservableObject {
         rows.append(tabRow)
         switch settingsTab {
         case 0:
-            rows.append([toggle("set.handocc", "Hands over 3D", "hand.raised.slash", s.handOcclusion) { $0.handOcclusion.toggle() },
-                         toggle("set.envocc", "LiDAR occlusion", "cube.transparent", s.envOcclusion) { $0.envOcclusion.toggle() },
-                         toggle("set.safety", "Safety view", "exclamationmark.shield", s.safetyPassthrough) { $0.safetyPassthrough.toggle() }])
+            rows.append([toggle("set.safety", "Safety view", "exclamationmark.shield", s.safetyPassthrough) { $0.safetyPassthrough.toggle() }])
             rows.append([toggle("set.shadows", "Real shadows", "shadow", s.realShadows) { $0.realShadows.toggle() },
                          toggle("set.mesh", "Room mesh", "square.grid.3x3", s.showMesh) { $0.showMesh.toggle() },
                          toggle("set.joints", "Hand skeleton", "hand.raised", s.showJoints) { $0.showJoints.toggle() }])

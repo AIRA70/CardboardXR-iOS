@@ -37,8 +37,6 @@ final class XRRenderer: NSObject, MTKViewDelegate {
     private struct EyeTarget {
         let color: MTLTexture
         let depth: MTLTexture
-        let uiColor: MTLTexture
-        let uiDepth: MTLTexture
         let output: MTLTexture?
     }
     private var targets: [EyeTarget] = []
@@ -49,47 +47,22 @@ final class XRRenderer: NSObject, MTKViewDelegate {
     private var lastScaleChange: CFTimeInterval = 0
 
     static let colorFormat: MTLPixelFormat = .bgra8Unorm_srgb
-    private var useGlass = true
-    private var framesDone = 0
-    private var drawCalls = 0
 
     init?(core: XRCore, view: MTKView) {
         self.core = core
         let dev = core.device
         device = dev
-        guard let q = dev.makeCommandQueue(), let lib = dev.makeDefaultLibrary() else {
-            Diag.log("no Metal command queue / shader library")
-            return nil
-        }
+        guard let q = dev.makeCommandQueue(), let lib = dev.makeDefaultLibrary() else { return nil }
         queue = q
 
-        var errors: [String] = []
         func pipeline(_ frag: String) -> MTLRenderPipelineState? {
             let d = MTLRenderPipelineDescriptor()
             d.vertexFunction = lib.makeFunction(name: "fullscreenVertex")
-            guard let f = lib.makeFunction(name: frag) else { errors.append("\(frag): missing"); return nil }
-            d.fragmentFunction = f
+            d.fragmentFunction = lib.makeFunction(name: frag)
             d.colorAttachments[0].pixelFormat = XRRenderer.colorFormat
-            do { return try dev.makeRenderPipelineState(descriptor: d) }
-            catch { errors.append("\(frag): \(error.localizedDescription)"); return nil }
+            return try? dev.makeRenderPipelineState(descriptor: d)
         }
-        Diag.stage("renderer: pipelines")
-        let full = Diag.safeMode ? nil : pipeline("compositeFragment")
-        guard let c = full ?? pipeline("compositeFragmentLite"), let d = pipeline("distortFragment") else {
-            let msg = "Renderer failed: " + errors.joined(separator: " | ")
-            Diag.log(msg)
-            DispatchQueue.main.async { core.diagText = String(msg.prefix(400)) }
-            return nil
-        }
-        if full == nil {
-            if !Diag.safeMode {
-                let msg = "Using simple renderer (liquid glass off): " + errors.joined(separator: " | ")
-                Diag.log(msg)
-                DispatchQueue.main.async { core.diagText = String(msg.prefix(400)) }
-            }
-        }
-        useGlass = full != nil
-        Diag.log("renderer: pipelines ok, glass=\(full != nil)")
+        guard let c = pipeline("compositeFragment"), let d = pipeline("distortFragment") else { return nil }
         compositePSO = c
         distortPSO = d
 
@@ -184,8 +157,7 @@ final class XRRenderer: NSObject, MTKViewDelegate {
             dd.usage = [.renderTarget, .shaderRead]
             dd.storageMode = .private
             let out: MTLTexture? = stereo ? device.makeTexture(descriptor: cd) : nil
-            return EyeTarget(color: device.makeTexture(descriptor: cd)!, depth: device.makeTexture(descriptor: dd)!,
-                             uiColor: device.makeTexture(descriptor: cd)!, uiDepth: device.makeTexture(descriptor: dd)!, output: out)
+            return EyeTarget(color: device.makeTexture(descriptor: cd)!, depth: device.makeTexture(descriptor: dd)!, output: out)
         }
     }
 
@@ -224,17 +196,9 @@ final class XRRenderer: NSObject, MTKViewDelegate {
     // MARK: Draw
 
     func draw(in view: MTKView) {
-        drawCalls += 1
-        Diag.stage("draw: waiting for AR frame")
-        guard let frame = core.session.currentFrame else {
-            if drawCalls == 240 { Diag.log("no AR frame after 240 draws (camera not running?) tracking=\(core.trackingState)") }
-            return
-        }
-        Diag.once("firstARFrame", "first AR frame \(Int(frame.camera.imageResolution.width))x\(Int(frame.camera.imageResolution.height))")
-        Diag.stage("draw: currentDrawable")
-        guard let drawable = view.currentDrawable,
+        guard let frame = core.session.currentFrame,
+              let drawable = view.currentDrawable,
               let cb = queue.makeCommandBuffer() else { return }
-        Diag.stage("draw: layout")
         let now = CACurrentMediaTime()
         let dt = Float(lastTime == 0 ? 1.0 / 60 : min(0.1, now - lastTime))
         lastTime = now
@@ -258,9 +222,7 @@ final class XRRenderer: NSObject, MTKViewDelegate {
         let fovDeg = CGFloat(2 * atan(layout.eyeTan.x) * 180 / .pi)
         for e in [core.eyeL, core.eyeR, core.eyeMono] { e.camera?.fieldOfView = fovDeg }
 
-        Diag.stage("draw: core.tick")
         core.tick(frame: frame, now: now, dt: dt, layout: layout)
-        Diag.stage("draw: encode")
 
         guard let y = texture(frame.capturedImage, .r8Unorm, plane: 0),
               let cbcr = texture(frame.capturedImage, .rg8Unorm, plane: 1) else { return }
@@ -286,16 +248,6 @@ final class XRRenderer: NSObject, MTKViewDelegate {
                           SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z))
         }
         let warp = upper(frame.camera.transform).transpose * upper(core.headTransform)
-        let glass = useGlass ? core.ui.glassUniforms(headTransform: core.headTransform) : [Float](repeating: 0, count: 412)
-
-        // SceneKit counts every render() call as a frame and allows only ~3 in flight, so each SceneKit
-        // pass gets its own command buffer, committed straight away (queue order keeps them before the
-        // composite). Putting all four passes in one uncommitted buffer deadlocked on the 4th.
-        func sceneKitPass(_ body: (MTLCommandBuffer) -> Void) {
-            guard let scb = queue.makeCommandBuffer() else { return }
-            body(scb)
-            scb.commit()
-        }
 
         for (i, eye) in eyes.enumerated() {
             let t = targets[i]
@@ -312,33 +264,8 @@ final class XRRenderer: NSObject, MTKViewDelegate {
             rpd.depthAttachment.loadAction = .clear
             rpd.depthAttachment.clearDepth = 1.0
             rpd.depthAttachment.storeAction = .store
-            Diag.stage("draw: SceneKit eye \(i)")
-            sceneKitPass { scn.render(atTime: now, viewport: CGRect(x: 0, y: 0, width: t.color.width, height: t.color.height),
-                                      commandBuffer: $0, passDescriptor: rpd) }
-            Diag.stage("draw: UI layer eye \(i)")
-
-            // Panel icons/text render in their own layer so the glass can sit between world and UI.
-            let worldMask = eye.camera?.categoryBitMask ?? Category.base
-            if useGlass {
-            eye.camera?.categoryBitMask = Category.ui
-            let upd = MTLRenderPassDescriptor()
-            upd.colorAttachments[0].texture = t.uiColor
-            upd.colorAttachments[0].loadAction = .clear
-            upd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            upd.colorAttachments[0].storeAction = .store
-            upd.depthAttachment.texture = t.uiDepth
-            upd.depthAttachment.loadAction = .clear
-            upd.depthAttachment.clearDepth = 1.0
-            upd.depthAttachment.storeAction = .dontCare
-            sceneKitPass { scn.render(atTime: now, viewport: CGRect(x: 0, y: 0, width: t.uiColor.width, height: t.uiColor.height),
-                                      commandBuffer: $0, passDescriptor: upd) }
-            eye.camera?.categoryBitMask = worldMask
-            } else {
-                // Simple renderer: panel content stays in the world layer.
-                eye.camera?.categoryBitMask = worldMask | Category.ui
-                if let enc = cb.makeRenderCommandEncoder(descriptor: { let d = MTLRenderPassDescriptor(); d.colorAttachments[0].texture = t.uiColor; d.colorAttachments[0].loadAction = .clear; d.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0); d.colorAttachments[0].storeAction = .store; return d }()) { enc.endEncoding() }
-            }
-            Diag.stage("draw: composite eye \(i)")
+            scn.render(atTime: now, viewport: CGRect(x: 0, y: 0, width: t.color.width, height: t.color.height),
+                       commandBuffer: cb, passDescriptor: rpd)
 
             // 2. Composite with passthrough and occlusion.
             let out = MTLRenderPassDescriptor()
@@ -354,19 +281,15 @@ final class XRRenderer: NSObject, MTKViewDelegate {
             enc.setFragmentTexture(seg?.0 ?? dummyR8, index: 4)
             enc.setFragmentTexture(pdepth?.0 ?? dummyR32, index: 5)
             enc.setFragmentTexture(sdepth?.0 ?? dummyR32, index: 6)
-            enc.setFragmentTexture(t.uiColor, index: 7)
-            enc.setFragmentBytes(glass, length: glass.count * MemoryLayout<Float>.stride, index: 1)
             let zoom = layout.stereo ? max(0.5, s.passthroughZoom) : 1
             var u = CompositeUniforms(
                 tanAndImage: SIMD4(layout.eyeTan.x, layout.eyeTan.y, imgSize.x, imgSize.y),
                 intrinsics: intr,
                 params: SIMD4(1 / zoom, core.effectivePassthrough, calib.x, calib.y),
-                flags: SIMD4(s.handOcclusion ? 1 : 0,
-                             (s.envOcclusion && demo.environmentOcclusion) ? 1 : 0,
-                             (seg != nil && pdepth != nil) ? 1 : 0,
-                             sdepth != nil ? 1 : 0),
+                // Masking (hand / room occlusion) is off: 3D content and the panel always draw on top.
+                flags: SIMD4(0, 0, 0, sdepth != nil ? 1 : 0),
                 extra: SIMD4(0.03, layout.stereo ? (i == 0 ? -s.ipd / 2 : s.ipd / 2) : 0, core.roomDepth, core.handDepth),
-                rot0: SIMD4(warp.columns.0, s.eyeDepth),
+                rot0: SIMD4(warp.columns.0, 0),
                 rot1: SIMD4(warp.columns.1, 0),
                 rot2: SIMD4(warp.columns.2, 0))
             enc.setFragmentBytes(&u, length: MemoryLayout<CompositeUniforms>.stride, index: 0)
@@ -398,16 +321,6 @@ final class XRRenderer: NSObject, MTKViewDelegate {
 
         cb.addCompletedHandler { [weak self] buffer in
             _ = keepAlive
-            if let err = buffer.error {
-                let msg = "GPU error: \(err.localizedDescription)"
-                Diag.once("gpuerr:" + msg, msg)
-                DispatchQueue.main.async { self?.core.diagText = String(msg.prefix(300)) }
-            }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.framesDone += 1
-                Diag.frameShown(self.framesDone)
-            }
             let t = buffer.gpuEndTime - buffer.gpuStartTime
             DispatchQueue.main.async {
                 guard let self, t > 0, t < 0.2 else { return }
@@ -416,7 +329,6 @@ final class XRRenderer: NSObject, MTKViewDelegate {
         }
         cb.present(drawable)
         cb.commit()
-        Diag.stage("draw: committed")
     }
 }
 
@@ -440,9 +352,7 @@ struct XRMetalView: UIViewRepresentable {
         v.enableSetNeedsDisplay = false
         v.isPaused = false
         v.backgroundColor = .black
-        Diag.stage("makeUIView: renderer init")
         let r = XRRenderer(core: core, view: v)
-        Diag.log(r == nil ? "renderer init FAILED" : "renderer init ok")
         context.coordinator.renderer = r
         v.delegate = r
         return v

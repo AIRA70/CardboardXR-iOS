@@ -26,51 +26,24 @@ enum PhysicsMask {
     }
 }
 
-// MARK: - Physical hand
+// MARK: - 3D hand
 
-/// Rotation needed to turn `from` into `to`, as an angular velocity (rad/s) reaching it in `tau` seconds.
-func angularDrive(from: simd_quatf, to: simd_quatf, tau: Float) -> SCNVector4 {
-    var d = to * from.inverse
-    if d.real < 0 { d = simd_quatf(vector: -d.vector) }
-    let angle = d.angle
-    guard angle > 1e-4 else { return SCNVector4(0, 1, 0, 0) }
-    let axis = simd_normalize(d.axis)
-    return SCNVector4(axis.x, axis.y, axis.z, min(angle / tau, 25))
-}
-
-/// Your hand as solid physics: a palm plate plus a sphere on every finger joint. They are dynamic
-/// bodies steered by velocity (not teleported), so objects can rest on your palm, get nudged gently,
-/// or get swatted, all with real contact physics. Shown as a glassy 3D hand only when "Hand skeleton" is on.
+/// A visible glassy 3D hand that follows your real hand, with solid sphere colliders on every joint
+/// so it can push, flick and bat physics objects around.
 final class PhysicsHand: NSObject, SCNPhysicsContactDelegate {
     let root = SCNNode()
-    private var fingers: [[SCNNode]] = []   // [hand][joint] colliders
-    private var palms: [SCNNode] = []
+    private var colliders: [[SCNNode]] = []    // [hand][joint]
     private var visualsJ: [[SCNNode]] = []
     private var visualsB: [[SCNNode]] = []
-    private var visualPalm: [SCNNode] = []
-    private var active = [false, false]
+    private var palm: [SCNNode] = []
+    private var velocity: [[SIMD3<Float>]] = []
+    private var lastPos: [[SIMD3<Float>]] = []
     private let parked = SIMD3<Float>(0, -100, 0)
     var enabled = false {
         didSet { if !enabled { park(0); park(1); root.isHidden = true } }
     }
+    /// The glassy 3D hand is only drawn when "Hand skeleton" is on; the colliders work either way.
     var showVisuals = false
-
-    private static func body(_ shape: SCNPhysicsShape) -> SCNPhysicsBody {
-        let b = SCNPhysicsBody(type: .dynamic, shape: shape)
-        b.mass = 4
-        b.isAffectedByGravity = false
-        b.friction = 1.0
-        b.rollingFriction = 0.6
-        b.restitution = 0.0
-        b.damping = 0
-        b.angularDamping = 0.9
-        b.allowsResting = false
-        b.categoryBitMask = PhysicsMask.hand
-        b.collisionBitMask = PhysicsMask.object
-        b.contactTestBitMask = PhysicsMask.object
-        b.continuousCollisionDetectionThreshold = 0.01
-        return b
-    }
 
     override init() {
         super.init()
@@ -81,20 +54,23 @@ final class PhysicsHand: NSObject, SCNPhysicsContactDelegate {
         mat.emission.contents = UIColor(red: 0.1, green: 0.25, blue: 0.35, alpha: 1)
         mat.transparencyMode = .dualLayer
         for _ in 0..<2 {
-            var fs: [SCNNode] = [], vj: [SCNNode] = [], vb: [SCNNode] = []
+            var cs: [SCNNode] = [], vj: [SCNNode] = [], vb: [SCNNode] = []
             for j in HandJoint.allCases {
-                let r: CGFloat = j.isTip ? 0.0095 : 0.0105
+                let r: CGFloat = j.isTip ? 0.009 : (HandJoint.palm.contains(j) ? 0.013 : 0.010)
                 let sphere = SCNSphere(radius: r)
                 sphere.firstMaterial = Mat.invisible()
                 let c = SCNNode(geometry: sphere)
                 c.name = "handbone"
-                let b = PhysicsHand.body(SCNPhysicsShape(geometry: sphere, options: nil))
-                b.angularVelocityFactor = SCNVector3(0, 0, 0)
-                c.physicsBody = b
+                let body = SCNPhysicsBody(type: .kinematic, shape: SCNPhysicsShape(geometry: sphere, options: nil))
+                body.categoryBitMask = PhysicsMask.hand
+                body.collisionBitMask = PhysicsMask.object
+                body.contactTestBitMask = PhysicsMask.object
+                body.friction = 0.8
+                c.physicsBody = body
                 c.simdPosition = parked
                 c.castsShadow = false
                 root.addChildNode(c)
-                fs.append(c)
+                cs.append(c)
 
                 let vs = SCNSphere(radius: r * 0.9)
                 vs.segmentCount = 12
@@ -115,124 +91,115 @@ final class PhysicsHand: NSObject, SCNPhysicsContactDelegate {
                 root.addChildNode(n)
                 vb.append(n)
             }
-            // Palm plate: a thin rounded box you can balance things on.
-            let box = SCNBox(width: 0.085, height: 0.022, length: 0.095, chamferRadius: 0.009)
-            box.firstMaterial = Mat.invisible()
-            let pn = SCNNode(geometry: box)
+            // Palm: one big collider in the middle of the hand.
+            let ps = SCNSphere(radius: 0.032)
+            ps.firstMaterial = Mat.invisible()
+            let pn = SCNNode(geometry: ps)
             pn.name = "handbone"
-            pn.physicsBody = PhysicsHand.body(SCNPhysicsShape(geometry: box, options: nil))
+            let pb = SCNPhysicsBody(type: .kinematic, shape: SCNPhysicsShape(geometry: ps, options: nil))
+            pb.categoryBitMask = PhysicsMask.hand
+            pb.collisionBitMask = PhysicsMask.object
+            pb.contactTestBitMask = PhysicsMask.object
+            pn.physicsBody = pb
             pn.simdPosition = parked
-            pn.castsShadow = false
             root.addChildNode(pn)
-            palms.append(pn)
-
-            let vbox = SCNBox(width: 0.08, height: 0.016, length: 0.09, chamferRadius: 0.008)
-            vbox.firstMaterial = mat
-            let vp = SCNNode(geometry: vbox)
-            vp.castsShadow = false
-            vp.renderingOrder = 40
-            root.addChildNode(vp)
-            visualPalm.append(vp)
-
-            fingers.append(fs)
+            palm.append(pn)
+            colliders.append(cs)
             visualsJ.append(vj)
             visualsB.append(vb)
+            velocity.append(Array(repeating: .zero, count: HandJoint.count + 1))
+            lastPos.append(Array(repeating: parked, count: HandJoint.count + 1))
         }
         root.isHidden = true
     }
 
-    private func teleport(_ n: SCNNode, _ p: SIMD3<Float>) {
-        n.simdWorldPosition = p
-        n.physicsBody?.velocity = SCNVector3(0, 0, 0)
-        n.physicsBody?.angularVelocity = SCNVector4(0, 1, 0, 0)
-        n.physicsBody?.resetTransform()
-    }
-
     private func park(_ i: Int) {
-        guard i < fingers.count, active[i] else { return }
-        active[i] = false
-        for c in fingers[i] { teleport(c, parked) }
-        teleport(palms[i], parked)
+        guard i < colliders.count else { return }
+        for c in colliders[i] { c.simdPosition = parked }
+        palm[i].simdPosition = parked
+        for k in 0..<velocity[i].count { velocity[i][k] = .zero; lastPos[i][k] = parked }
     }
 
-    /// Steer a collider towards its target with a velocity (time constant ~25 ms).
-    private func drive(_ n: SCNNode, to target: SIMD3<Float>) {
-        let pos = n.presentation.simdWorldPosition
-        if simd_distance(pos, target) > 0.25 { teleport(n, target); return }
-        var v = (target - pos) / 0.025
-        let s = simd_length(v)
-        if s > 6 { v = v / s * 6 }
-        n.physicsBody?.velocity = SCNVector3(v.x, v.y, v.z)
-    }
-
-    /// `holding[i]` turns off the colliders of a hand that is holding something (so it doesn't fight it).
+    /// `holding[i]` disables the colliders of a hand that is holding something (so it doesn't fight it).
     func update(hands: [TrackedHand], holding: [Bool], cameraPosition: SIMD3<Float>, dt: Float) {
         guard enabled else { return }
         root.isHidden = false
         for h in hands {
             let i = h.index
-            let show = h.visible && showVisuals
-            for n in visualsJ[i] { n.isHidden = !show }
-            for n in visualsB[i] { n.isHidden = !show }
-            visualPalm[i].isHidden = !show
-            if show {
-                // Visuals sit 2 cm towards you so your real hand never hides them.
-                var vis = h.joints
-                for k in 0..<vis.count {
-                    let toCam = cameraPosition - vis[k]
-                    let l = simd_length(toCam)
-                    if l > 1e-4 { vis[k] += toCam / l * 0.02 }
-                }
-                for (k, n) in visualsJ[i].enumerated() { n.simdPosition = vis[k] }
-                for (b, pair) in HandJoint.bones.enumerated() {
-                    visualsB[i][b].stretch(from: vis[pair.0.rawValue], to: vis[pair.1.rawValue])
-                }
-                visualPalm[i].simdPosition = h.palm + simd_normalize(cameraPosition - h.palm) * 0.02
-                visualPalm[i].simdOrientation = h.palmRotation
+            let show = h.visible
+            for n in visualsJ[i] { n.isHidden = !(show && showVisuals) }
+            for n in visualsB[i] { n.isHidden = !(show && showVisuals) }
+            guard show else { park(i); continue }
+            // Visuals sit 2 cm towards you so your real hand never hides them.
+            var vis = h.joints
+            for k in 0..<vis.count {
+                let toCam = cameraPosition - vis[k]
+                let l = simd_length(toCam)
+                if l > 1e-4 { vis[k] += toCam / l * 0.02 }
             }
-            guard h.visible, !holding[i] else { park(i); continue }
-            if !active[i] {
-                active[i] = true
-                for (k, c) in fingers[i].enumerated() { teleport(c, h.joints[k]) }
-                teleport(palms[i], h.palm)
-                palms[i].simdOrientation = h.palmRotation
-                palms[i].physicsBody?.resetTransform()
-                continue
+            for (k, n) in visualsJ[i].enumerated() {
+                let cur = n.simdPosition
+                n.simdPosition = cur.y < -50 ? vis[k] : cur + (vis[k] - cur) * 0.55
             }
-            for (k, c) in fingers[i].enumerated() { drive(c, to: h.joints[k]) }
-            drive(palms[i], to: h.palm)
-            palms[i].physicsBody?.angularVelocity = angularDrive(from: palms[i].presentation.simdWorldOrientation, to: h.palmRotation, tau: 0.04)
+            for (b, pair) in HandJoint.bones.enumerated() {
+                visualsB[i][b].stretch(from: visualsJ[i][pair.0.rawValue].simdPosition, to: visualsJ[i][pair.1.rawValue].simdPosition)
+            }
+            let active = !holding[i]
+            for (k, c) in colliders[i].enumerated() {
+                moveCollider(c, to: active ? h.joints[k] : parked, hand: i, slot: k, dt: dt)
+            }
+            moveCollider(palm[i], to: active ? h.palm : parked, hand: i, slot: HandJoint.count, dt: dt)
         }
     }
 
-    // Fast swats get a little extra kick; slow contact is pure physics (so things can rest on your hand).
+    private func moveCollider(_ c: SCNNode, to target: SIMD3<Float>, hand: Int, slot: Int, dt: Float) {
+        let cur = c.simdWorldPosition
+        let next = (cur.y < -50 || target.y < -50) ? target : cur + (target - cur) * 0.55
+        c.simdWorldPosition = next
+        let prev = lastPos[hand][slot]
+        if prev.y > -50 && next.y > -50 && dt > 0 {
+            let v = (next - prev) / dt
+            velocity[hand][slot] = velocity[hand][slot] * 0.5 + v * 0.5
+        } else {
+            velocity[hand][slot] = .zero
+        }
+        lastPos[hand][slot] = next
+    }
+
+    private func handVelocity(of node: SCNNode) -> SIMD3<Float>? {
+        for i in 0..<colliders.count {
+            if let k = colliders[i].firstIndex(where: { $0 === node }) { return velocity[i][k] }
+            if palm[i] === node { return velocity[i][HandJoint.count] }
+        }
+        return nil
+    }
+
+    // Give objects a proper knock when the hand hits them (kinematic contacts alone feel too soft).
     func physicsWorld(_ world: SCNPhysicsWorld, didBegin contact: SCNPhysicsContact) {
         let aIsHand = contact.nodeA.name == "handbone"
         let bIsHand = contact.nodeB.name == "handbone"
         guard aIsHand != bIsHand else { return }
         let handNode = aIsHand ? contact.nodeA : contact.nodeB
         let other = aIsHand ? contact.nodeB : contact.nodeA
-        guard let body = other.physicsBody, body.type == .dynamic, let hv = handNode.physicsBody?.velocity else { return }
-        let v = SIMD3<Float>(hv.x, hv.y, hv.z)
+        guard let body = other.physicsBody, body.type == .dynamic, let v = handVelocity(of: handNode) else { return }
         let speed = simd_length(v)
-        guard speed > 1.2 else { return }
+        guard speed > 0.15 else { return }
         let capped = speed > 5 ? v / speed * 5 : v
-        let m = Float(body.mass) * 0.3
-        body.applyForce(SCNVector3(capped.x * m, capped.y * m, capped.z * m), asImpulse: true)
+        let m = Float(body.mass)
+        body.applyForce(SCNVector3(capped.x * m * 0.8, capped.y * m * 0.8, capped.z * m * 0.8), asImpulse: true)
     }
 }
 
 // MARK: - Grabbing
 
-/// Close your whole hand around an object to grab it. Held objects are steered by velocity (not
-/// teleported), follow your hand's rotation, collide with and push everything, and keep their momentum
-/// when you open your hand (throwing). Grip while pointing at a far object to pull it to your hand.
+/// Pinch to grab: held objects are driven by velocity (not teleported), so they collide with and push
+/// everything they touch, and keep their momentum when you let go (throwing). Pinch while pointing at a
+/// far object to pull it to your hand.
 final class GrabSystem {
     private unowned let core: XRCore
     private struct Held {
         let node: SCNNode
-        var offset: SIMD3<Float>          // in palm space
-        var rotOffset: simd_quatf         // object rotation relative to the palm
+        var offset: SIMD3<Float>
         var pulling: Bool
         let gravity: Bool
     }
@@ -244,20 +211,19 @@ final class GrabSystem {
 
     func isHolding(_ hand: Int) -> Bool { held[hand] != nil }
 
-    private static func radius(_ n: SCNNode) -> Float { Float(n.boundingSphere.radius) }
-
-    /// Grip anchor: centre of the closed hand.
-    private func gripPoint(_ h: TrackedHand) -> SIMD3<Float> {
-        (h.palm * 2 + h.joint(.middlePIP) + h.joint(.indexPIP)) / 4
+    private static func radius(_ n: SCNNode) -> Float {
+        let (a, b) = n.boundingSphere
+        _ = a
+        return Float(b)
     }
 
     /// Returns true if something was grabbed.
-    func gripBegan(_ h: TrackedHand, candidates: [SCNNode], allowFar: Bool) -> Bool {
-        let p = gripPoint(h)
+    func pinchBegan(_ h: TrackedHand, candidates: [SCNNode], allowFar: Bool) -> Bool {
+        let p = h.pinchPoint
         var best: (SCNNode, Float)?
         for n in candidates where n.physicsBody?.type == .dynamic && !held.values.contains(where: { $0.node === n }) {
             let d = simd_distance(n.presentation.simdWorldPosition, p) - GrabSystem.radius(n)
-            if d < 0.07 && (best == nil || d < best!.1) { best = (n, d) }
+            if d < 0.06 && (best == nil || d < best!.1) { best = (n, d) }
         }
         var pulling = false
         if best == nil && allowFar {
@@ -273,13 +239,9 @@ final class GrabSystem {
         }
         guard let node = best?.0, let body = node.physicsBody else { return false }
         let pos = node.presentation.simdWorldPosition
-        let inv = h.palmRotation.inverse
-        held[h.index] = Held(node: node,
-                             offset: pulling ? .zero : inv.act(pos - p),
-                             rotOffset: inv * node.presentation.simdWorldOrientation,
-                             pulling: pulling,
-                             gravity: body.isAffectedByGravity)
+        held[h.index] = Held(node: node, offset: pulling ? .zero : pos - p, pulling: pulling, gravity: body.isAffectedByGravity)
         body.isAffectedByGravity = false
+        body.angularVelocity = SCNVector4(0, 0, 0, 0)
         Synth.shared.play("pop", volume: 0.3)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         return true
@@ -290,31 +252,28 @@ final class GrabSystem {
             let h = core.hands.hands[i]
             guard h.visible, let body = g.node.physicsBody else { release(i); continue }
             let pos = g.node.presentation.simdWorldPosition
-            let grip = gripPoint(h)
-            var target = grip + h.palmRotation.act(g.offset)
+            var target = h.pinchPoint + g.offset
             if g.pulling {
-                target = grip
+                target = h.pinchPoint
                 if simd_distance(pos, target) < 0.06 {
                     var ng = g
                     ng.pulling = false
-                    ng.offset = h.palmRotation.inverse.act(pos - grip)
-                    ng.rotOffset = h.palmRotation.inverse * g.node.presentation.simdWorldOrientation
+                    ng.offset = pos - h.pinchPoint
                     held[i] = ng
                 }
             }
-            var v = (target - pos) / (g.pulling ? 0.18 : 0.06)
+            var v = (target - pos) / (g.pulling ? 0.18 : 0.05)
             let s = simd_length(v)
-            if s > 5 { v = v / s * 5 }
+            if s > 9 { v = v / s * 9 }
             body.velocity = SCNVector3(v.x, v.y, v.z)
-            if !g.pulling {
-                body.angularVelocity = angularDrive(from: g.node.presentation.simdWorldOrientation, to: h.palmRotation * g.rotOffset, tau: 0.08)
-            }
+            let av = body.angularVelocity
+            body.angularVelocity = SCNVector4(av.x, av.y, av.z, av.w * 0.85)
         }
     }
 
-    /// Returns true if this hand was holding something (it's now released / thrown).
+    /// Returns true if this hand was holding something (it's now thrown).
     @discardableResult
-    func gripEnded(_ hand: Int) -> Bool {
+    func pinchEnded(_ hand: Int) -> Bool {
         guard held[hand] != nil else { return false }
         release(hand)
         return true
@@ -323,8 +282,9 @@ final class GrabSystem {
     private func release(_ i: Int) {
         guard let g = held.removeValue(forKey: i), let body = g.node.physicsBody else { return }
         body.isAffectedByGravity = g.gravity
+        // A little boost makes throws feel right (hand tracking smooths out the flick).
         let v = body.velocity
-        body.velocity = SCNVector3(v.x * 1.2, v.y * 1.2, v.z * 1.2)
+        body.velocity = SCNVector3(v.x * 1.25, v.y * 1.25, v.z * 1.25)
     }
 
     func releaseAll() {
