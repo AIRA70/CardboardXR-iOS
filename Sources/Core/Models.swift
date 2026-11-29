@@ -16,16 +16,6 @@ final class PointerModel: ObservableObject {
     }
 }
 
-/// Offset (points, per eye) of the world-anchored stereo HUD relative to the lens centre.
-final class HUDOffsetModel: ObservableObject {
-    @Published private(set) var offset = CGSize.zero
-
-    func set(_ o: CGSize) {
-        if abs(o.width - offset.width) < 0.4 && abs(o.height - offset.height) < 0.4 { return }
-        offset = o
-    }
-}
-
 /// Which HUD element the pointer/gaze is over and the gaze-dwell progress.
 final class HoverModel: ObservableObject {
     @Published var hoveredID: String?

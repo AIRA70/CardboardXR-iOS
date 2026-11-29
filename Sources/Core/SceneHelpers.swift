@@ -317,14 +317,64 @@ final class RoomMesh {
             node.simdTransform = a.transform
             node.setCategory(Category.roomMesh, recursive: false)
             node.castsShadow = false
-            let shape = SCNPhysicsShape(geometry: geo, options: [.type: SCNPhysicsShape.ShapeType.concavePolyhedron])
-            let body = SCNPhysicsBody(type: .static, shape: shape)
-            body.friction = 0.9
-            body.restitution = 0.1
-            node.physicsBody = body
             if node.parent == nil { root.addChildNode(node) }
             nodes[a.identifier] = (node, gid)
             rebuilt += 1
+        }
+        for (id, v) in nodes where !seen.contains(id) {
+            v.node.removeFromParentNode()
+            nodes[id] = nil
+        }
+    }
+
+    func clear() {
+        for (_, v) in nodes { v.node.removeFromParentNode() }
+        nodes.removeAll()
+    }
+}
+
+// MARK: - LiDAR-detected surfaces as physics colliders (cheap, stable)
+
+final class PlaneColliders {
+    let root = SCNNode()
+    private var nodes: [UUID: (node: SCNNode, extent: SIMD2<Float>)] = [:]
+    private let invisible = Mat.invisible()
+    private let shadow = Mat.shadowCatcher()
+    var shadows = false {
+        didSet {
+            guard shadows != oldValue else { return }
+            for (_, v) in nodes { v.node.geometry?.firstMaterial = shadows ? shadow : invisible }
+        }
+    }
+
+    func update(planes: [ARPlaneAnchor]) {
+        var seen = Set<UUID>()
+        for p in planes {
+            seen.insert(p.identifier)
+            let ext = SIMD2<Float>(max(0.1, p.planeExtent.width), max(0.1, p.planeExtent.height))
+            let centre = simd_float4x4(translation: p.center)
+            let spin = simd_float4x4(simd_quatf(angle: p.planeExtent.rotationOnYAxis, axis: SIMD3<Float>(0, 1, 0)))
+            let sink = simd_float4x4(translation: SIMD3<Float>(0, -0.02, 0))
+            let local = centre * spin * sink
+            let world = p.transform * local
+            if let e = nodes[p.identifier], simd_distance(e.extent, ext) < 0.08 {
+                e.node.simdTransform = world
+                e.node.physicsBody?.resetTransform()
+                continue
+            }
+            nodes[p.identifier]?.node.removeFromParentNode()
+            let box = SCNBox(width: CGFloat(ext.x), height: 0.04, length: CGFloat(ext.y), chamferRadius: 0)
+            box.firstMaterial = shadows ? shadow : invisible
+            let n = SCNNode(geometry: box)
+            n.simdTransform = world
+            n.categoryBitMask = Category.roomMesh
+            n.castsShadow = false
+            let body = SCNPhysicsBody(type: .static, shape: SCNPhysicsShape(geometry: box, options: nil))
+            body.friction = 0.9
+            body.restitution = 0.15
+            n.physicsBody = body
+            root.addChildNode(n)
+            nodes[p.identifier] = (n, ext)
         }
         for (id, v) in nodes where !seen.contains(id) {
             v.node.removeFromParentNode()

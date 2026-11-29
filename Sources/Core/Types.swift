@@ -73,6 +73,17 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         }
     }
 
+    var uiTint: UIColor {
+        switch self {
+        case .lobby: return .systemGray
+        case .cubes: return .systemOrange
+        case .paint: return .systemPink
+        case .portal: return .systemCyan
+        case .rush: return .systemPurple
+        case .video: return .systemBlue
+        }
+    }
+
     var wantsHands: Bool {
         switch self {
         case .cubes, .paint, .rush: return true
@@ -131,17 +142,17 @@ struct XRSettings: Codable, Equatable {
     var eyeDepth: Float = 0.0            // metres behind the camera
     var sixDof = true
     var predictMotion = true
-    var showJoints = true
+    var showJoints = false
     var handOcclusion = true
     var envOcclusion = true
     var showMesh = false
-    var realShadows = true
+    var realShadows = false
     var safetyPassthrough = true
     var dwellSelect = true
     var maxBrightness = true
-    var hudScale: Float = 0.5
+    var hudScale: Float = 1.0          // floating panel size multiplier
 
-    private static let key = "CardboardXR.settings.v1"
+    private static let key = "CardboardXR.settings.v2"
 
     static func load() -> XRSettings {
         guard let data = UserDefaults.standard.data(forKey: key),

@@ -6,8 +6,27 @@ import simd
 // MARK: - Lobby
 
 final class LobbyDemo: DemoBase {
+    override var panelDrop: Float { 0.1 }
+
     override func enter() {
-        core.showHint("Look around slowly so LiDAR can scan your room, then pick an experience.", seconds: 5)
+        core.showHint("Look around slowly so LiDAR can find your floor and tables, then pick an experience.", seconds: 5)
+    }
+
+    override func panelRows() -> [UIRow] {
+        let s = core.status
+        let scan: String
+        if !s.lidar { scan = "No LiDAR found: camera tracking only" }
+        else if s.planes < 2 { scan = "Scanning your room with LiDAR… look around slowly" }
+        else { scan = "Room ready · \(s.planes) surfaces found" }
+        let c = core
+        let tiles: UIRow = DemoID.experiences.map { d in
+            UIItem.tile("tile.\(d.rawValue)", title: d.title, subtitle: d.tagline, symbol: d.symbol, tint: d.uiTint) { [weak c] in
+                c?.open(d)
+            }
+        }
+        return [[.label("lobby.title", "CardboardXR", size: 26, bold: true)],
+                [.label("lobby.scan", scan, size: 13)],
+                tiles]
     }
 }
 
@@ -21,112 +40,122 @@ final class CubeSandboxDemo: DemoBase {
     private struct Grab {
         let node: SCNNode
         var offset: SIMD3<Float>
-        var last: SIMD3<Float>
-        var velocity: SIMD3<Float>
-        var rayDistance: Float?
+        var target: SIMD3<Float>
+        var history: [(TimeInterval, SIMD3<Float>)]
     }
     private var grabs: [Int: Grab] = [:]
-    private let rays: [SCNNode]
-    private let floorNode = SCNNode()
+    private let ghost = SCNNode()
+    private var ghostHit: (position: SIMD3<Float>, normal: SIMD3<Float>)?
+    private var frameCount = 0
+    private let size: Float = 0.08
     private let palette: [UIColor] = [.systemOrange, .systemTeal, .systemPink, .systemYellow, .systemGreen, .systemIndigo, .white]
     private var colorIndex = 0
 
     override init(core: XRCore) {
-        let rayGeo = SCNCylinder(radius: 0.0018, height: 1)
-        rayGeo.firstMaterial = Mat.glow(UIColor.white, alpha: 0.35)
-        rays = (0..<2).map { _ in
-            let n = SCNNode(geometry: rayGeo)
-            n.isHidden = true
-            return n
-        }
         super.init(core: core)
-        rays.forEach { root.addChildNode($0) }
-        // Fallback floor (in case the LiDAR mesh hasn't covered the floor yet).
-        let floorBox = SCNBox(width: 40, height: 0.1, length: 40, chamferRadius: 0)
-        floorBox.firstMaterial = Mat.invisible()
-        floorNode.geometry = floorBox
-        floorNode.physicsBody = SCNPhysicsBody(type: .kinematic, shape: SCNPhysicsShape(geometry: floorBox, options: nil))
-        floorNode.isHidden = false
-        root.addChildNode(floorNode)
+        let g = SCNBox(width: CGFloat(size), height: CGFloat(size), length: CGFloat(size), chamferRadius: 0.008)
+        let m = Mat.unlit(UIColor(white: 1, alpha: 0.35))
+        m.writesToDepthBuffer = false
+        g.firstMaterial = m
+        ghost.geometry = g
+        ghost.isHidden = true
+        ghost.castsShadow = false
+        root.addChildNode(ghost)
+    }
+
+    override func panelRows() -> [UIRow] {
+        [[.button("cubes.add", "Add cube", symbol: "plus.square.fill") { [weak self] in self?.addAtGhostOrFront() },
+          .button("cubes.gravity", "Gravity", symbol: "arrow.down.circle", selected: gravityOn) { [weak self] in self?.gravityOn.toggle() },
+          .button("cubes.clear", "Clear", symbol: "trash") { [weak self] in self?.clear() },
+          .label("cubes.count", cubeCount == 1 ? "1 cube" : "\(cubeCount) cubes", size: 14, width: 80)]]
+    }
+
+    override func enter() {
+        core.showHint("Look at a table or the floor and tap or pinch to put a cube there. Pinch a cube to pick it up, let go to throw.", seconds: 6)
+    }
+
+    override func exit() {
+        ghost.isHidden = true
+        grabs.removeAll()
     }
 
     override func update(dt: Float) {
-        if let fy = core.floorY { floorNode.simdPosition = SIMD3<Float>(core.headPosition.x, fy - 0.05, core.headPosition.z) }
-        else { floorNode.simdPosition = SIMD3<Float>(0, -50, 0) }
+        frameCount += 1
+        // Placement preview where you're looking (LiDAR raycast), a few times per second.
+        if frameCount % 4 == 0 {
+            let (o, d) = core.gazeRay
+            ghostHit = core.raycastReal(origin: o, direction: d)
+        }
+        if let hit = ghostHit, grabs.isEmpty {
+            ghost.isHidden = false
+            ghost.simdPosition = hit.position + hit.normal * (size / 2 + 0.002)
+            ghost.simdOrientation = simd_quatf(angle: atan2(-core.headTransform.forward.x, -core.headTransform.forward.z), axis: SIMD3<Float>(0, 1, 0))
+        } else {
+            ghost.isHidden = true
+        }
 
-        // Remove cubes that fell through the world.
+        // Held cubes glide to the hand (hand tracking runs at ~30 Hz, the display at 60).
+        for (_, g) in grabs {
+            let cur = g.node.simdWorldPosition
+            g.node.simdWorldPosition = cur + (g.target - cur) * 0.5
+        }
+
+        // Clean up cubes that fell out of the room.
         let limit = (core.floorY ?? (core.headPosition.y - 2)) - 3
         for c in cubes where c.presentation.simdWorldPosition.y < limit { remove(c) }
-
-        // Far-pointing rays from each hand.
-        for h in core.hands.hands {
-            let ray = rays[h.index]
-            guard h.visible else { ray.isHidden = true; continue }
-            let (o, d) = core.handRay(h)
-            var length: Float = 1.5
-            if let g = grabs[h.index], let rd = g.rayDistance { length = rd }
-            else if let hit = core.hitVirtual(origin: o, direction: d, under: root, maxDistance: 4, where: { $0.name == "cube" }) {
-                length = simd_distance(o, hit.1)
-            }
-            ray.isHidden = grabs[h.index] != nil && grabs[h.index]?.rayDistance == nil
-            ray.stretch(from: o, to: o + d * length)
-        }
     }
 
     override func pinchBegan(_ hand: TrackedHand) {
         let p = hand.pinchPoint
-        // 1. Near grab
-        if let c = nearestCube(to: p, within: 0.09) {
-            startGrab(hand: hand.index, node: c, at: p, rayDistance: nil)
+        if let c = nearestCube(to: p, within: 0.1) {
+            let pos = c.presentation.simdWorldPosition
+            c.simdWorldPosition = pos
+            c.physicsBody?.type = .kinematic
+            c.physicsBody?.velocity = SCNVector3(0, 0, 0)
+            c.physicsBody?.angularVelocity = SCNVector4(0, 0, 0, 0)
+            grabs[hand.index] = Grab(node: c, offset: pos - p, target: pos, history: [(core.time, pos)])
+            Synth.shared.play("pop", volume: 0.3)
             return
         }
-        // 2. Ray grab
-        let (o, d) = core.handRay(hand)
-        if let hit = core.hitVirtual(origin: o, direction: d, under: root, maxDistance: 4, where: { $0.name == "cube" }) {
-            startGrab(hand: hand.index, node: hit.0, at: o + d * simd_distance(o, hit.1), rayDistance: simd_distance(o, hit.1))
-            return
-        }
-        // 3. Place a new cube on the real surface you are pinching towards.
-        let head = core.headPosition
-        let dir = simd_normalize(p - head)
-        if let hit = core.raycastReal(origin: head, direction: dir) {
+        if core.settings.mode == .cardboard, let hit = ghostHit {
             addCube(at: hit.position, normal: hit.normal)
         } else {
-            addCube(at: p, normal: SIMD3<Float>(0, 1, 0))
+            let head = core.cameraTransform.translation
+            if let hit = core.raycastReal(origin: head, direction: simd_normalize(p - head)) {
+                addCube(at: hit.position, normal: hit.normal)
+            }
         }
     }
 
     override func pinchMoved(_ hand: TrackedHand) {
         guard var g = grabs[hand.index] else { return }
-        let target: SIMD3<Float>
-        if let rd = g.rayDistance {
-            let (o, d) = core.handRay(hand)
-            target = o + d * rd
-        } else {
-            target = hand.pinchPoint + g.offset
+        let t = hand.pinchPoint + g.offset
+        if simd_distance(t, g.target) > 0.0005 {
+            g.target = t
+            g.history.append((core.time, t))
+            g.history.removeAll { core.time - $0.0 > 0.15 }
         }
-        let dt = Float(1.0 / 60.0)
-        let v = (target - g.last) / dt
-        g.velocity = g.velocity * 0.6 + v * 0.4
-        g.last = target
-        g.node.simdWorldPosition = target
         grabs[hand.index] = g
     }
 
     override func pinchEnded(_ hand: TrackedHand) {
         guard let g = grabs.removeValue(forKey: hand.index), let body = g.node.physicsBody else { return }
+        g.node.simdWorldPosition = g.target
         body.type = .dynamic
         body.isAffectedByGravity = gravityOn
-        let v = g.velocity
+        var v = SIMD3<Float>(repeating: 0)
+        if let first = g.history.first, let last = g.history.last, last.0 - first.0 > 0.02 {
+            v = (last.1 - first.1) / Float(last.0 - first.0)
+        }
         let speed = simd_length(v)
-        let capped = speed > 6 ? v / speed * 6 : v
-        body.velocity = SCNVector3(capped.x, capped.y, capped.z)
-        Synth.shared.play("pop", volume: 0.4)
+        if speed > 6 { v = v / speed * 6 }
+        body.velocity = SCNVector3(v.x, v.y, v.z)
+        body.resetTransform()
     }
 
     override func trigger(origin: SIMD3<Float>, direction: SIMD3<Float>) {
         if let hit = core.hitVirtual(origin: origin, direction: direction, under: root, maxDistance: 6, where: { $0.name == "cube" }) {
-            hit.0.physicsBody?.applyForce(SCNVector3(direction.x * 1.2, 1.2, direction.z * 1.2), asImpulse: true)
+            hit.0.physicsBody?.applyForce(SCNVector3(direction.x * 1.2, 1.0, direction.z * 1.2), asImpulse: true)
             Synth.shared.play("thud", volume: 0.5)
             return
         }
@@ -135,10 +164,12 @@ final class CubeSandboxDemo: DemoBase {
         }
     }
 
-    func addCubeAtGaze() {
-        let (o, d) = core.gazeRay
-        if let hit = core.raycastReal(origin: o, direction: d) { addCube(at: hit.position, normal: hit.normal) }
-        else { addCube(at: o + d * 0.6, normal: SIMD3<Float>(0, 1, 0)) }
+    func addAtGhostOrFront() {
+        if let hit = ghostHit { addCube(at: hit.position, normal: hit.normal) }
+        else {
+            let (o, d) = core.gazeRay
+            addCube(at: o + d * 0.6, normal: SIMD3<Float>(0, 1, 0))
+        }
     }
 
     func clear() {
@@ -149,22 +180,23 @@ final class CubeSandboxDemo: DemoBase {
     }
 
     private func addCube(at p: SIMD3<Float>, normal: SIMD3<Float>) {
-        let size: CGFloat = 0.08
-        let box = SCNBox(width: size, height: size, length: size, chamferRadius: 0.008)
+        guard cubes.count < 60 else { return }
+        let s = CGFloat(size)
+        let box = SCNBox(width: s, height: s, length: s, chamferRadius: 0.008)
         box.firstMaterial = Mat.pbr(palette[colorIndex % palette.count], roughness: 0.35)
         colorIndex += 1
         let n = SCNNode(geometry: box)
         n.name = "cube"
         n.castsShadow = true
-        n.simdPosition = p + normal * Float(size / 2 + 0.01)
-        n.simdOrientation = simd_quatf(angle: Float.random(in: 0...(.pi / 2)), axis: SIMD3<Float>(0, 1, 0))
+        n.simdPosition = p + normal * (size / 2 + 0.01)
+        n.simdOrientation = ghost.simdOrientation
         let body = SCNPhysicsBody(type: .dynamic, shape: SCNPhysicsShape(geometry: box, options: nil))
         body.mass = 0.3
         body.friction = 0.8
-        body.restitution = 0.15
-        body.angularDamping = 0.3
+        body.restitution = 0.1
+        body.angularDamping = 0.4
+        body.damping = 0.05
         body.isAffectedByGravity = gravityOn
-        body.continuousCollisionDetectionThreshold = 0.04
         n.physicsBody = body
         root.addChildNode(n)
         cubes.append(n)
@@ -185,15 +217,5 @@ final class CubeSandboxDemo: DemoBase {
             if d < r && (best == nil || d < best!.1) { best = (c, d) }
         }
         return best?.0
-    }
-
-    private func startGrab(hand: Int, node: SCNNode, at p: SIMD3<Float>, rayDistance: Float?) {
-        let pos = node.presentation.simdWorldPosition
-        node.simdWorldPosition = pos
-        node.physicsBody?.type = .kinematic
-        node.physicsBody?.velocity = SCNVector3(0, 0, 0)
-        node.physicsBody?.angularVelocity = SCNVector4(0, 0, 0, 0)
-        grabs[hand] = Grab(node: node, offset: rayDistance == nil ? pos - p : .zero, last: pos, velocity: .zero, rayDistance: rayDistance)
-        Synth.shared.play("pop", volume: 0.3)
     }
 }

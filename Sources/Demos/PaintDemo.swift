@@ -221,6 +221,23 @@ final class PaintDemo: DemoBase {
 
     var currentColor: UIColor { PaintDemo.colors[colorIndex] }
 
+    override var panelDrop: Float { 0.32 }
+
+    override func panelRows() -> [UIRow] {
+        let swatches: UIRow = PaintDemo.colors.indices.map { i in
+            UIItem.swatch("paint.color.\(i)", PaintDemo.colors[i], selected: colorIndex == i) { [weak self] in self?.colorIndex = i }
+        }
+        var tools: UIRow = Brush.allCases.map { b in
+            UIItem.button("paint.brush.\(b.rawValue)", b.title, symbol: b.symbol, selected: brush == b) { [weak self] in self?.brush = b }
+        }
+        tools.append(.button("paint.size", "Size \(PaintDemo.sizeNames[sizeIndex])", symbol: "circle.dotted") { [weak self] in self?.cycleSize() })
+        return [swatches,
+                tools,
+                [.button("paint.undo", "Undo", symbol: "arrow.uturn.backward") { [weak self] in self?.undo() },
+                 .button("paint.clear", "Clear", symbol: "trash") { [weak self] in self?.clear() },
+                 .button("paint.room", "Dark room", symbol: "moon", selected: darkRoom) { [weak self] in self?.darkRoom.toggle() }]]
+    }
+
     override func update(dt: Float) {
         let fy = core.floorY ?? (core.headPosition.y - 1.5)
         floorNode.simdPosition = SIMD3<Float>(core.headPosition.x, fy, core.headPosition.z)

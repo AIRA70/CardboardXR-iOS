@@ -58,6 +58,28 @@ final class OrbRushDemo: DemoBase {
         arena.isHidden = true
     }
 
+    override var panelDrop: Float { -0.22 }   // scoreboard floats above the rings
+
+    override func panelRows() -> [UIRow] {
+        switch phase {
+        case .idle:
+            return [[.button("rush.start", "Start round", symbol: "play.fill", selected: true, tint: .systemPurple) { [weak self] in self?.start() },
+                     .label("rush.best", "Best \(best)", size: 15)]]
+        case .playing, .paused:
+            var row: UIRow = [.label("rush.score", "Score \(score)", size: 15, width: 110, bold: true),
+                              .label("rush.combo", "×\(multiplier)  combo \(combo)", size: 14, width: 130),
+                              .label("rush.time", "\(Int(timeLeft.rounded(.up)))s", size: 15, width: 50, bold: true),
+                              .button("rush.pause", phase == .paused ? "Resume" : "Pause", symbol: phase == .paused ? "play.fill" : "pause.fill") { [weak self] in self?.togglePause() }]
+            if phase == .paused { row.append(.button("rush.quit", "Quit", symbol: "xmark") { [weak self] in self?.quit() }) }
+            return [row]
+        case .results:
+            return [[.label("rush.over", "Round over", size: 20, bold: true)],
+                    [.label("rush.summary", "Score \(score) · Best \(best)\nPerfect \(perfects) · Good \(goods) · Miss \(misses)", size: 14, width: 360)],
+                    [.button("rush.again", "Play again", symbol: "arrow.clockwise", selected: true, tint: .systemPurple) { [weak self] in self?.start() },
+                     .button("rush.done", "Done", symbol: "checkmark") { [weak self] in self?.quit() }]]
+        }
+    }
+
     override func enter() {
         phase = .idle
         core.showHint("Press Start, then hit the orbs with your hand as they reach the rings.", seconds: 5)

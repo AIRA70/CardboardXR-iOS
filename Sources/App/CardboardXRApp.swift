@@ -28,7 +28,6 @@ struct CardboardXRApp: App {
                 .environmentObject(core.hover)
                 .environmentObject(core.pointer)
                 .environmentObject(core.mask)
-                .environmentObject(core.hudOffset)
                 .statusBarHidden(true)
                 .persistentSystemOverlays(.hidden)
                 .preferredColorScheme(.dark)

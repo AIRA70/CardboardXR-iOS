@@ -127,6 +127,54 @@ final class VideoDemo: DemoBase {
 
     var pageCount: Int { max(1, (items.count + VideoDemo.pageSize - 1) / VideoDemo.pageSize) }
 
+    override var panelDrop: Float { 0.3 }
+
+    override func panelRows() -> [UIRow] {
+        var rows: [UIRow] = []
+        if showLibrary || current == nil {
+            var list: UIRow = pageItems.map { item in
+                UIItem.button("video.item.\(item.url.lastPathComponent)", item.title,
+                              symbol: VideoFormat.guess(from: item.url.lastPathComponent).isFlat ? "film" : "pano",
+                              selected: current == item) { [weak self] in self?.play(item) }
+            }
+            if items.isEmpty { list = [.label("video.empty", "No videos yet", size: 14)] }
+            rows.append(list)
+            var nav: UIRow = []
+            if pageCount > 1 {
+                nav.append(.button("video.prev", symbol: "chevron.left") { [weak self] in guard let self else { return }; self.page = max(0, self.page - 1) })
+                nav.append(.label("video.page", "\(page + 1) / \(pageCount)", size: 13, width: 60))
+                nav.append(.button("video.next", symbol: "chevron.right") { [weak self] in guard let self else { return }; self.page = min(self.pageCount - 1, self.page + 1) })
+            }
+            nav.append(.button("video.refresh", "Refresh", symbol: "arrow.clockwise") { [weak self] in self?.refreshLibrary() })
+            if current != nil { nav.append(.button("video.back", "Back to video", symbol: "xmark") { [weak self] in self?.showLibrary = false }) }
+            rows.append(nav)
+        } else if showControls {
+            let t = "\(VideoDemo.time(progress)) / \(VideoDemo.time(duration))"
+            rows.append([.button("video.back10", symbol: "gobackward.10") { [weak self] in self?.seek(by: -10) },
+                         .button("video.play", symbol: isPlaying ? "pause.fill" : "play.fill", selected: true, tint: .systemBlue) { [weak self] in self?.togglePlay() },
+                         .button("video.fwd10", symbol: "goforward.10") { [weak self] in self?.seek(by: 10) },
+                         .label("video.time", t, size: 14, width: 110)])
+            rows.append([.button("video.format", format.title, symbol: "rectangle.3.group") { [weak self] in self?.cycleFormat() },
+                         .button("video.library", "Library", symbol: "list.bullet") { [weak self] in self?.showLibrary = true },
+                         .button("video.hide", "Hide", symbol: "eye.slash") { [weak self] in self?.showControls = false },
+                         .button("video.stop", symbol: "stop.fill") { [weak self] in self?.stop() }])
+        } else {
+            rows.append([.label("video.hint", "Tap or pinch to show controls", size: 13)])
+        }
+        if let st = downloadStatus { rows.append([.label("video.status", st, size: 12, width: 420)]) }
+        return rows
+    }
+
+    static func time(_ t: Double) -> String {
+        guard t.isFinite, t >= 0 else { return "0:00" }
+        let s = Int(t)
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    override func pinchBegan(_ hand: TrackedHand) {
+        if current != nil && !showControls { showControls = true }
+    }
+
     // MARK: Playback
 
     func play(_ item: VideoItem) {

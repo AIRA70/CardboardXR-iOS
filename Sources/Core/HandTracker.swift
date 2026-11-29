@@ -67,6 +67,7 @@ struct HandInput: @unchecked Sendable {
     let imageSize: SIMD2<Float>
     let cameraTransform: simd_float4x4
     let timestamp: TimeInterval
+    let wantMask: Bool
     let maskMaxDepth: Float
 }
 
@@ -180,7 +181,9 @@ enum HandWorker {
         }
 
         // 3. Hand mask for the HUD (person segmentation in front of the floating UI).
-        batch.mask = makeMask(seg: seg, personDepth: pdepth, depth: depth, maxDepth: input.maskMaxDepth)
+        if input.wantMask {
+            batch.mask = makeMask(seg: seg, personDepth: pdepth, depth: depth, maxDepth: input.maskMaxDepth)
+        }
         return batch
     }
 
@@ -314,9 +317,13 @@ final class HandTracker {
     var anyVisible: Bool { hands.contains { $0.visible } }
 
     /// Kick off hand tracking on a background queue if the previous frame is done.
-    func submit(frame: ARFrame, maskMaxDepth: Float) {
-        guard !busy else { return }
+    private var lastSubmit: TimeInterval = 0
+
+    func submit(frame: ARFrame, wantMask: Bool, maskMaxDepth: Float) {
+        // ~30 Hz is plenty for hands and halves the Vision load.
+        guard !busy, frame.timestamp - lastSubmit > 0.03 else { return }
         busy = true
+        lastSubmit = frame.timestamp
         let input = HandInput(
             image: frame.capturedImage,
             depth: frame.sceneDepth?.depthMap,
@@ -327,6 +334,7 @@ final class HandTracker {
             imageSize: SIMD2(Float(frame.camera.imageResolution.width), Float(frame.camera.imageResolution.height)),
             cameraTransform: frame.camera.transform,
             timestamp: frame.timestamp,
+            wantMask: wantMask,
             maskMaxDepth: maskMaxDepth)
         queue.async { [weak self] in
             let batch = HandWorker.process(input)

@@ -31,7 +31,6 @@ final class XRCore: ObservableObject {
     let pointer = PointerModel()
     let hover = HoverModel()
     let mask = HandMaskModel()
-    let hudOffset = HUDOffsetModel()
     let registry = HUDRegistry()
 
     // MARK: AR / scene
@@ -46,6 +45,7 @@ final class XRCore: ObservableObject {
     let ambientLight = SCNNode()
     let sunLight = SCNNode()
     let roomMesh = RoomMesh()
+    let planeColliders = PlaneColliders()
     let handVisuals = HandVisuals()
     let hands = HandTracker()
     private let motion = CMMotionManager()
@@ -70,13 +70,17 @@ final class XRCore: ObservableObject {
     private var touchActive = false
     private var touchStart = CGPoint.zero
     private var touchTravelled: CGFloat = 0
+    private var touchOnPanel = false
     private var lastHandSeen: TimeInterval = 0
     private var originalBrightness: CGFloat?
     private var hintToken = 0
-    private var hudAnchor: (yaw: Float, pitch: Float)?
+    private(set) var trackingState: ARCamera.TrackingState = .notAvailable
+    var settingsTab = 0
+    private var meshAnchorCount = 0
     var renderScale: Float = 1
 
     // MARK: Demos
+    lazy var ui = WorldUIController(core: self)
     lazy var lobby = LobbyDemo(core: self)
     lazy var cubes = CubeSandboxDemo(core: self)
     lazy var paint = PaintDemo(core: self)
@@ -102,9 +106,10 @@ final class XRCore: ObservableObject {
     init() {
         scene.background.contents = UIColor.clear
         scene.physicsWorld.gravity = SCNVector3(0, -9.8, 0)
-        scene.physicsWorld.timeStep = 1.0 / 120.0
+        scene.physicsWorld.timeStep = 1.0 / 60.0
         scene.rootNode.addChildNode(contentRoot)
         scene.rootNode.addChildNode(roomMesh.root)
+        scene.rootNode.addChildNode(planeColliders.root)
         scene.rootNode.addChildNode(handVisuals.root)
         scene.rootNode.addChildNode(headNode)
         for n in [eyeL, eyeR, eyeMono] {
@@ -126,7 +131,7 @@ final class XRCore: ObservableObject {
         let sun = SCNLight()
         sun.type = .directional
         sun.intensity = 900
-        sun.castsShadow = true
+        sun.castsShadow = false
         sun.shadowMode = .deferred
         sun.shadowColor = UIColor(white: 0, alpha: 0.45)
         sun.shadowRadius = 6
@@ -153,6 +158,7 @@ final class XRCore: ObservableObject {
             motion.deviceMotionUpdateInterval = 1.0 / 100.0
             motion.startDeviceMotionUpdates()
         }
+        scene.rootNode.addChildNode(ui.root)
         let d = activeDemo
         contentRoot.addChildNode(d.root)
         d.enter()
@@ -202,6 +208,7 @@ final class XRCore: ObservableObject {
         contentRoot.addChildNode(d.root)
         d.enter()
         updateCameraMasks()
+        ui.place()
         if id != .lobby { showHint(id.details, seconds: 6) }
     }
 
@@ -217,8 +224,8 @@ final class XRCore: ObservableObject {
 
     func recenter() {
         if !settings.sixDof { lockedPosition = cameraTransform.translation }
-        hudAnchor = nil
         activeDemo.recenter()
+        ui.place()
         showHint("Recentered", seconds: 1.2)
     }
 
@@ -231,6 +238,7 @@ final class XRCore: ObservableObject {
             registry.removeAll()
             hover.hoveredID = nil
             applyBrightness()
+            ui.place()
             if settings.mode == .cardboard { showHint("Put the phone in your viewer. Look at a button and pinch, tap the screen, or hold your gaze to select.", seconds: 6) }
         }
         if old.maxBrightness != settings.maxBrightness { applyBrightness() }
@@ -292,14 +300,15 @@ final class XRCore: ObservableObject {
         eyeMono.simdPosition = .zero
 
         // Hands
-        hands.submit(frame: frame, maskMaxDepth: 1.0)
+        hands.submit(frame: frame, wantMask: settings.mode == .handheld && settings.handOcclusion, maskMaxDepth: 1.0)
         let events = hands.update(now: frame.timestamp)
         handVisuals.update(hands: hands.hands, show: settings.showJoints, cameraPosition: head.translation)
         if hands.anyVisible { lastHandSeen = frame.timestamp }
 
-        if settings.mode == .cardboard { updateHUDAnchor(dt: dt) } else { hudAnchor = nil; hudOffset.set(.zero) }
+        trackingState = frame.camera.trackingState
         updatePointer(now: frame.timestamp)
         route(events)
+        ui.tick(now: frame.timestamp)
 
         // Room understanding
         if frameIndex % 12 == 0 { updateAnchors(frame) }
@@ -318,8 +327,8 @@ final class XRCore: ObservableObject {
             fpsStamp = now
             s.thermal = ["Nominal", "Fair", "Serious", "Critical"][min(3, ProcessInfo.processInfo.thermalState.rawValue)]
             s.tracking = trackingText(frame.camera.trackingState)
-            s.meshAnchors = roomMesh.count
-            s.planes = frame.anchors.filter { $0 is ARPlaneAnchor }.count
+            s.meshAnchors = meshAnchorCount
+            s.planes = frame.anchors.filter { ($0 as? ARPlaneAnchor)?.alignment == .horizontal }.count
             s.handsVisible = frame.timestamp - lastHandSeen < 1.5
             s.renderScale = renderScale
             if s != status { status = s }
@@ -344,40 +353,6 @@ final class XRCore: ObservableObject {
     // MARK: Pointer, hover and dwell
 
     /// Gaze point inside the primary stereo HUD canvas (in canvas coordinates).
-    /// The stereo HUD is anchored in the world (lazily following your head), so turning your head moves the
-    /// fixed reticle across it. The gaze point is the canvas centre minus the canvas' on-screen offset.
-    var stereoGazePoint: CGPoint {
-        let c = StereoMath.canvasSize
-        let s = CGFloat(max(0.25, settings.hudScale))
-        let o = hudOffset.offset
-        return CGPoint(x: c.width / 2 - o.width / s, y: c.height / 2 - o.height / s)
-    }
-
-    private func updateHUDAnchor(dt: Float) {
-        let f = headTransform.forward
-        let yaw = atan2(f.x, -f.z)
-        let pitch = asin(clampf(f.y, -1, 1))
-        guard var a = hudAnchor else {
-            hudAnchor = (yaw, pitch)
-            return
-        }
-        var dyaw = yaw - a.yaw
-        while dyaw > .pi { dyaw -= 2 * .pi }
-        while dyaw < -.pi { dyaw += 2 * .pi }
-        var dpitch = pitch - a.pitch
-        // Lazy follow: if you look far away, the HUD drifts back in front of you.
-        let maxYaw: Float = 0.6, maxPitch: Float = 0.45
-        if abs(dyaw) > maxYaw { a.yaw += (dyaw - (dyaw > 0 ? maxYaw : -maxYaw)) * min(1, dt * 4); }
-        if abs(dpitch) > maxPitch { a.pitch += (dpitch - (dpitch > 0 ? maxPitch : -maxPitch)) * min(1, dt * 4) }
-        hudAnchor = a
-        dyaw = yaw - a.yaw
-        while dyaw > .pi { dyaw -= 2 * .pi }
-        while dyaw < -.pi { dyaw += 2 * .pi }
-        dpitch = pitch - a.pitch
-        let ppt = StereoMath.pointsPerTan(settings: settings)
-        hudOffset.set(CGSize(width: -CGFloat(tan(dyaw)) * ppt, height: CGFloat(tan(dpitch)) * ppt))
-    }
-
     /// Camera-image pixel -> HUD point in phone AR mode.
     func imageToScreen(_ px: SIMD2<Float>) -> CGPoint {
         let K = intrinsics
@@ -410,9 +385,6 @@ final class XRCore: ObservableObject {
                 p = imageToScreen(h.isPinching ? h.pinchImg : h.image(.indexTip))
                 pressed = h.isPinching
             }
-        } else {
-            p = stereoGazePoint
-            pressed = hands.hands.contains { $0.visible && $0.isPinching }
         }
         pointer.set(p, pressed: pressed)
 
@@ -444,10 +416,11 @@ final class XRCore: ObservableObject {
             let hand = hands.hands[e.hand]
             switch e.kind {
             case .pinchBegan:
-                let pointerHand = settings.mode == .cardboard || e.hand == hands.primaryIndex
-                if pointerHand, let id = hover.hoveredID {
+                if settings.mode == .handheld, e.hand == hands.primaryIndex, let id = hover.hoveredID {
                     uiPinch[e.hand] = true
                     fireUI(id)
+                } else if ui.handlePinchBegan(hand) {
+                    uiPinch[e.hand] = true
                 } else {
                     uiPinch[e.hand] = false
                     activeDemo.pinchBegan(hand)
@@ -458,7 +431,7 @@ final class XRCore: ObservableObject {
                 if !uiPinch[e.hand] { activeDemo.pinchEnded(hand) }
                 uiPinch[e.hand] = false
             case .palmSummon:
-                showSettings.toggle()
+                ui.summon()
             }
         }
     }
@@ -470,14 +443,16 @@ final class XRCore: ObservableObject {
             touchActive = true
             touchStart = p
             touchTravelled = 0
+            touchOnPanel = false
             if settings.mode == .handheld {
                 let r = screenRay(p)
-                activeDemo.touchBegan(origin: r.0, direction: r.1)
+                touchOnPanel = ui.panel.intersect(origin: r.0, direction: r.1) != nil
+                if !touchOnPanel { activeDemo.touchBegan(origin: r.0, direction: r.1) }
             }
             return
         }
         touchTravelled = max(touchTravelled, hypot(p.x - touchStart.x, p.y - touchStart.y))
-        if settings.mode == .handheld {
+        if settings.mode == .handheld && !touchOnPanel {
             let r = screenRay(p)
             activeDemo.touchMoved(origin: r.0, direction: r.1)
         }
@@ -489,12 +464,15 @@ final class XRCore: ObservableObject {
         let isTap = touchTravelled < 14
         if settings.mode == .handheld {
             let r = screenRay(p)
-            activeDemo.touchEnded(origin: r.0, direction: r.1)
-            if isTap { activeDemo.trigger(origin: r.0, direction: r.1) }
+            if touchOnPanel {
+                if isTap { _ = ui.handleTap(origin: r.0, direction: r.1) }
+            } else {
+                activeDemo.touchEnded(origin: r.0, direction: r.1)
+                if isTap { activeDemo.trigger(origin: r.0, direction: r.1) }
+            }
         } else if isTap {
-            if let id = hover.hoveredID { fireUI(id) }
-            else {
-                let g = gazeRay
+            let g = gazeRay
+            if !ui.handleTap(origin: g.0, direction: g.1) {
                 activeDemo.trigger(origin: g.0, direction: g.1)
             }
         }
@@ -559,8 +537,12 @@ final class XRCore: ObservableObject {
 
     private func updateAnchors(_ frame: ARFrame) {
         let meshes = frame.anchors.compactMap { $0 as? ARMeshAnchor }
-        roomMesh.update(anchors: meshes)
-        let planes = frame.anchors.compactMap { $0 as? ARPlaneAnchor }.filter { $0.alignment == .horizontal }
+        meshAnchorCount = meshes.count
+        // The full LiDAR mesh is only built for the debug view; physics uses detected surfaces (much cheaper).
+        if settings.showMesh { roomMesh.update(anchors: meshes, maxRebuilds: 2) } else if roomMesh.count > 0 { roomMesh.clear() }
+        let allPlanes = frame.anchors.compactMap { $0 as? ARPlaneAnchor }
+        planeColliders.update(planes: allPlanes)
+        let planes = allPlanes.filter { $0.alignment == .horizontal }
         let headY = headTransform.translation.y
         let floors = planes.filter { p in
             if case .floor = p.classification { return true }
@@ -573,11 +555,10 @@ final class XRCore: ObservableObject {
     }
 
     private func updateMeshAppearance() {
-        let a: MeshAppearance
-        if settings.showMesh || (currentDemo == .lobby && roomMesh.count < 8) { a = .debug }
-        else if settings.realShadows { a = .shadows }
-        else { a = .invisible }
-        roomMesh.setAppearance(a)
+        roomMesh.setAppearance(settings.showMesh ? .debug : .invisible)
+        let shadows = settings.realShadows && activeDemo.usesRoomMesh
+        planeColliders.shadows = shadows
+        if sunLight.light?.castsShadow != shadows { sunLight.light?.castsShadow = shadows }
     }
 
     private func updateLighting(_ frame: ARFrame) {
@@ -628,6 +609,110 @@ final class XRCore: ObservableObject {
         if case .normal = frame.camera.trackingState { limited = false } else { limited = true }
         let tTarget: Float = (limited && activeDemo.passthroughOpacity < 0.9) ? 0.7 : 0
         trackingFade += (tTarget - trackingFade) * 0.2
+    }
+
+    // MARK: Floating panel content
+
+    func panelRows() -> [UIRow] {
+        var rows: [UIRow] = []
+        if settings.mode == .cardboard {
+            var nav: UIRow = []
+            if currentDemo != .lobby { nav.append(.button("nav.home", symbol: "chevron.left") { [weak self] in self?.open(.lobby) }) }
+            nav.append(.label("nav.title", currentDemo.title, size: 17, bold: true))
+            nav.append(.button("nav.recenter", symbol: "scope") { [weak self] in self?.recenter() })
+            nav.append(.button("nav.mode", "Phone AR", symbol: "iphone") { [weak self] in self?.toggleMode() })
+            nav.append(.button("nav.settings", symbol: "gearshape.fill", selected: showSettings) { [weak self] in self?.showSettings.toggle() })
+            nav.append(.button("nav.hide", symbol: "eye.slash") { [weak self] in self?.ui.hidden = true })
+            rows.append(nav)
+            if let hint { rows.append([.label("hint", hint, size: 13, width: 480)]) }
+        }
+        rows += showSettings ? settingsRows() : activeDemo.panelRows()
+        return rows
+    }
+
+    private func toggle(_ id: String, _ title: String, _ symbol: String, _ on: Bool, _ flip: @escaping (inout XRSettings) -> Void) -> UIItem {
+        .button(id, title, symbol: on ? "checkmark.circle.fill" : symbol, selected: on) { [weak self] in
+            guard let self else { return }
+            var s = self.settings
+            flip(&s)
+            self.settings = s
+        }
+    }
+
+    private func setting(_ change: @escaping (inout XRSettings) -> Void) -> () -> Void {
+        { [weak self] in
+            guard let self else { return }
+            var s = self.settings
+            change(&s)
+            self.settings = s
+        }
+    }
+
+    private func settingsRows() -> [UIRow] {
+        let s = settings
+        let tabs = ["View", "Tracking", "Lens", "Info"]
+        var rows: [UIRow] = []
+        var tabRow: UIRow = tabs.indices.map { i in
+            UIItem.button("set.tab.\(i)", tabs[i], selected: settingsTab == i) { [weak self] in self?.settingsTab = i }
+        }
+        tabRow.append(.button("set.close", symbol: "xmark") { [weak self] in self?.showSettings = false })
+        rows.append(tabRow)
+        switch settingsTab {
+        case 0:
+            rows.append([toggle("set.handocc", "Hand masking", "hand.raised.slash", s.handOcclusion) { $0.handOcclusion.toggle() },
+                         toggle("set.envocc", "LiDAR occlusion", "cube.transparent", s.envOcclusion) { $0.envOcclusion.toggle() },
+                         toggle("set.safety", "Safety view", "exclamationmark.shield", s.safetyPassthrough) { $0.safetyPassthrough.toggle() }])
+            rows.append([toggle("set.shadows", "Real shadows", "shadow", s.realShadows) { $0.realShadows.toggle() },
+                         toggle("set.mesh", "Room mesh", "square.grid.3x3", s.showMesh) { $0.showMesh.toggle() },
+                         toggle("set.joints", "Hand skeleton", "hand.raised", s.showJoints) { $0.showJoints.toggle() }])
+            rows.append(stepperRow("set.ui", "Panel size", String(format: "%.0f%%", s.hudScale * 100),
+                                   dec: setting { $0.hudScale = max(0.6, $0.hudScale - 0.1) },
+                                   inc: setting { $0.hudScale = min(1.6, $0.hudScale + 0.1) })
+                        + [toggle("set.bright", "Max brightness", "sun.max", s.maxBrightness) { $0.maxBrightness.toggle() }])
+        case 1:
+            rows.append([toggle("set.6dof", s.sixDof ? "6DoF" : "3DoF", "move.3d", s.sixDof) { $0.sixDof.toggle() },
+                         toggle("set.predict", "Motion prediction", "gyroscope", s.predictMotion) { $0.predictMotion.toggle() },
+                         toggle("set.dwell", "Gaze dwell", "eye", s.dwellSelect) { $0.dwellSelect.toggle() }])
+            rows.append(stepperRow("set.eyedepth", "Eye offset", String(format: "%.0f mm", s.eyeDepth * 1000),
+                                   dec: setting { $0.eyeDepth = max(0, $0.eyeDepth - 0.01) },
+                                   inc: setting { $0.eyeDepth = min(0.12, $0.eyeDepth + 0.01) })
+                        + [.button("set.rescan", "Rescan room", symbol: "arrow.clockwise") { [weak self] in self?.runSession(reset: true) }])
+        case 2:
+            rows.append([.button("set.viewer", s.viewer.title, symbol: "eyeglasses") { [weak self] in
+                guard let self else { return }
+                var n = self.settings
+                n.apply(preset: n.viewer.next)
+                self.settings = n
+            }] + stepperRow("set.ipd", "Eye distance", String(format: "%.1f mm", s.ipd * 1000),
+                            dec: setting { $0.ipd = max(0.050, $0.ipd - 0.001) },
+                            inc: setting { $0.ipd = min(0.080, $0.ipd + 0.001) }))
+            rows.append(stepperRow("set.k1", "Distortion k1", String(format: "%.2f", s.k1),
+                                   dec: setting { $0.k1 = max(0, $0.k1 - 0.02); $0.viewer = .custom },
+                                   inc: setting { $0.k1 = min(1.2, $0.k1 + 0.02); $0.viewer = .custom })
+                        + stepperRow("set.k2", "Distortion k2", String(format: "%.2f", s.k2),
+                                     dec: setting { $0.k2 = max(0, $0.k2 - 0.02); $0.viewer = .custom },
+                                     inc: setting { $0.k2 = min(1.2, $0.k2 + 0.02); $0.viewer = .custom }))
+            rows.append(stepperRow("set.lens", "Lens spacing", String(format: "%.1f mm", s.interLens * 1000),
+                                   dec: setting { $0.interLens = max(0.050, $0.interLens - 0.001); $0.viewer = .custom },
+                                   inc: setting { $0.interLens = min(0.075, $0.interLens + 0.001); $0.viewer = .custom })
+                        + stepperRow("set.vert", "Lens height", String(format: "%+.1f mm", s.lensVertical * 1000),
+                                     dec: setting { $0.lensVertical = max(-0.015, $0.lensVertical - 0.001) },
+                                     inc: setting { $0.lensVertical = min(0.015, $0.lensVertical + 0.001) }))
+            rows.append(stepperRow("set.zoom", "Passthrough", String(format: "%.2f×", s.passthroughZoom),
+                                   dec: setting { $0.passthroughZoom = max(0.6, $0.passthroughZoom - 0.05) },
+                                   inc: setting { $0.passthroughZoom = min(2.0, $0.passthroughZoom + 0.05) })
+                        + stepperRow("set.s2l", "Screen–lens", String(format: "%.1f mm", s.screenToLens * 1000),
+                                     dec: setting { $0.screenToLens = max(0.030, $0.screenToLens - 0.001); $0.viewer = .custom },
+                                     inc: setting { $0.screenToLens = min(0.060, $0.screenToLens + 0.001); $0.viewer = .custom }))
+        default:
+            let st = status
+            let info = "\(st.fps) fps · thermal \(st.thermal) · render \(Int(st.renderScale * 100))%\n"
+                + "Tracking: \(st.tracking) · LiDAR: \(st.lidar ? "yes" : "no") · People segmentation: \(st.personSegmentation ? "yes" : "no")\n"
+                + "Surfaces: \(st.planes) · Mesh chunks: \(st.meshAnchors) · Hands: \(st.handsVisible ? "visible" : "not visible")\n"
+                + "Hold an open palm up for 1 s to bring this panel in front of you"
+            rows.append([.label("set.info", info, size: 13, width: 520)])
+        }
+        return rows
     }
 
     /// Final passthrough opacity for the compositor.

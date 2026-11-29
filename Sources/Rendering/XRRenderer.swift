@@ -101,7 +101,8 @@ final class XRRenderer: NSObject, MTKViewDelegate {
             let tanX = (imgW / 2) / fx * 0.97
             layout.stereo = false
             layout.eyeTan = SIMD2(tanX, tanX * H / W)
-            let size = CGSize(width: CGFloat(Int(W * rs)), height: CGFloat(Int(H * rs)))
+            // The 3D layer renders at 75% and is upscaled in the composite (camera stays full-res).
+            let size = CGSize(width: CGFloat(Int(W * rs * 0.75)), height: CGFloat(Int(H * rs * 0.75)))
             return (layout, size, nil, nil)
         }
 
@@ -132,7 +133,7 @@ final class XRRenderer: NSObject, MTKViewDelegate {
         tanY = clampf(tanY, 0.4, 1.6)
         layout.stereo = true
         layout.eyeTan = SIMD2(tanX, tanY)
-        let w = min(2048, Int(W / 2 * 1.25 * rs))
+        let w = min(1600, Int(W / 2 * 1.1 * rs))
         let h = max(64, Int(Float(w) * tanY / tanX))
         let left = DistortUniforms(lens: SIMD4(lx, ly, mpp, s.screenToLens), k: SIMD4(s.k1, s.k2, tanX, tanY))
         let right = DistortUniforms(lens: SIMD4(rx, ly, mpp, s.screenToLens), k: SIMD4(s.k1, s.k2, tanX, tanY))
@@ -269,7 +270,7 @@ final class XRRenderer: NSObject, MTKViewDelegate {
                              (s.envOcclusion && demo.environmentOcclusion) ? 1 : 0,
                              (seg != nil && pdepth != nil) ? 1 : 0,
                              sdepth != nil ? 1 : 0),
-                extra: SIMD4(0.03, 0, 0, 0))
+                extra: SIMD4(0.03, layout.stereo ? (i == 0 ? -s.ipd / 2 : s.ipd / 2) : 0, 0, 0))
             enc.setFragmentBytes(&u, length: MemoryLayout<CompositeUniforms>.stride, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             enc.endEncoding()

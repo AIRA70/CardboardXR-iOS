@@ -29,7 +29,21 @@ static inline float3 srgbToLinear(float3 c) {
     return select(hi, lo, c <= float3(0.04045f));
 }
 
+constant float4x4 ycbcrToRGB = float4x4(
+    float4(+1.0000, +1.0000, +1.0000, +0.0000),
+    float4(+0.0000, -0.3441, +1.7720, +0.0000),
+    float4(+1.4020, -0.7141, +0.0000, +0.0000),
+    float4(-0.7010, +0.5291, -0.8860, +1.0000));
+
+static inline float3 cameraLinear(texture2d<float> camY, texture2d<float> camCbCr, sampler s, float2 cuv) {
+    float y = camY.sample(s, cuv).r;
+    float2 cbcr = camCbCr.sample(s, cuv).rg;
+    return srgbToLinear(saturate((ycbcrToRGB * float4(y, cbcr, 1.0)).rgb));
+}
+
 // Camera passthrough + SceneKit layer, with LiDAR / people occlusion.
+// In Cardboard mode each eye gets its own view of the room: the camera image is re-projected
+// to the eye position using LiDAR depth, so real and virtual objects line up in stereo.
 fragment float4 compositeFragment(VOut in [[stage_in]],
                                   texture2d<float> camY [[texture(0)]],
                                   texture2d<float> camCbCr [[texture(1)]],
@@ -43,33 +57,52 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
     constexpr sampler pnt(address::clamp_to_edge, filter::nearest);
 
     float2 uv = in.uv;
-    float tx = (uv.x * 2.0 - 1.0) * u.tanAndImage.x;
-    float ty = (1.0 - uv.y * 2.0) * u.tanAndImage.y;
+    float2 t = float2((uv.x * 2.0 - 1.0) * u.tanAndImage.x, (1.0 - uv.y * 2.0) * u.tanAndImage.y);
     float2 imageSize = u.tanAndImage.zw;
+    float4 K = u.intrinsics;
+    float eyeX = u.extra.y;           // eye position relative to the camera (metres, camera x axis)
+    bool hasDepth = u.flags.w > 0.5;
 
-    // True-scale mapping (used for occlusion so it lines up with the 3D content).
-    float2 px1 = float2(u.intrinsics.z + u.intrinsics.x * tx, u.intrinsics.w - u.intrinsics.y * ty);
-    float2 cuv1 = px1 / imageSize;
-    // Displayed passthrough (optionally magnified).
+    // Per-eye re-projection: an eye ray (t) at depth z appears to the camera at t + (eyeX / z, 0).
+    float2 tc = t;
+    if (fabs(eyeX) > 1e-4f) {
+        for (int i = 0; i < 3; i++) {
+            float z = 1.5f;
+            if (hasDepth) {
+                float2 duv = float2(K.z + K.x * tc.x, K.w - K.y * tc.y) / imageSize;
+                float d = sceneDepth.sample(pnt, saturate(duv)).r;
+                if (d > 0.08f) { z = d; }
+            }
+            tc = float2(t.x + eyeX / z, t.y);
+        }
+    }
+
+    // True-scale camera coordinates (for occlusion) and displayed (optionally magnified) ones.
+    float2 cuv1 = float2(K.z + K.x * tc.x, K.w - K.y * tc.y) / imageSize;
     float invZoom = u.params.x;
-    float2 pxz = float2(u.intrinsics.z + u.intrinsics.x * tx * invZoom, u.intrinsics.w - u.intrinsics.y * ty * invZoom);
-    float2 cuv = pxz / imageSize;
+    float2 cuv = float2(K.z + K.x * tc.x * invZoom, K.w - K.y * tc.y * invZoom) / imageSize;
     float inside = (cuv.x >= 0.0 && cuv.x <= 1.0 && cuv.y >= 0.0 && cuv.y <= 1.0) ? 1.0 : 0.0;
     float inside1 = (cuv1.x >= 0.0 && cuv1.x <= 1.0 && cuv1.y >= 0.0 && cuv1.y <= 1.0) ? 1.0 : 0.0;
 
-    // YCbCr (full range) -> sRGB -> linear.
-    const float4x4 ycbcrToRGB = float4x4(
-        float4(+1.0000, +1.0000, +1.0000, +0.0000),
-        float4(+0.0000, -0.3441, +1.7720, +0.0000),
-        float4(+1.4020, -0.7141, +0.0000, +0.0000),
-        float4(-0.7010, +0.5291, -0.8860, +1.0000));
-    float y = camY.sample(lin, cuv).r;
-    float2 cbcr = camCbCr.sample(lin, cuv).rg;
-    float3 cam = saturate((ycbcrToRGB * float4(y, cbcr, 1.0)).rgb);
-    cam = srgbToLinear(cam) * inside;
-
     // Virtual layer (premultiplied, linear because the target is sRGB).
     float4 v = virtualColor.sample(lin, uv);
+
+    // Camera: sharp normally, frosted (blurred) behind translucent glass panels.
+    float3 cam;
+    if (v.a > 0.03f && v.a < 0.97f) {
+        float3 acc = float3(0.0);
+        float r = 0.014f;
+        for (int i = 0; i < 12; i++) {
+            float ang = float(i) * 0.5235988f;
+            float rr = (i % 2 == 0) ? r : r * 0.5f;
+            acc += cameraLinear(camY, camCbCr, lin, cuv + float2(cos(ang), sin(ang) * 1.33f) * rr);
+        }
+        cam = acc / 12.0f;
+    } else {
+        cam = cameraLinear(camY, camCbCr, lin, cuv);
+    }
+    cam *= inside;
+
     float vz = virtualDepth.sample(pnt, uv);
     float den = vz - u.params.z;
     float vd = (fabs(den) < 1e-7f) ? 1e6f : u.params.w / den;
@@ -84,7 +117,7 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
             occ = max(occ, seg * inFront);
         }
     }
-    if (u.flags.y > 0.5 && u.flags.w > 0.5 && inside1 > 0.5) {
+    if (u.flags.y > 0.5 && hasDepth && inside1 > 0.5) {
         float sd = sceneDepth.sample(pnt, cuv1).r;
         if (sd > 0.05) {
             float inFront = smoothstep(u.extra.x - 0.02, u.extra.x + 0.04, vd - sd);

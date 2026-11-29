@@ -18,6 +18,11 @@ class DemoBase: ObservableObject {
     /// Render the LiDAR room mesh (shadows / debug) for this demo.
     var usesRoomMesh: Bool { true }
 
+    /// Controls shown on this demo's floating panel.
+    func panelRows() -> [UIRow] { [] }
+    /// How far below eye level the demo's panel floats (metres).
+    var panelDrop: Float { 0.28 }
+
     func enter() {}
     func exit() {}
     func update(dt: Float) {}

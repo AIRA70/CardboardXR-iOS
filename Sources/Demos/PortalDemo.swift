@@ -197,6 +197,13 @@ final class PortalDemo: DemoBase {
         applyInside(false, animated: false)
     }
 
+    override func panelRows() -> [UIRow] {
+        let text = !placed ? "Look at the floor, then pinch or tap" : (inside ? "You're in the other world" : "Walk through the doorway")
+        var row: UIRow = [.label("portal.status", text, size: 15)]
+        if placed { row.append(.button("portal.reset", "Move door", symbol: "arrow.triangle.2.circlepath") { [weak self] in self?.reset() }) }
+        return [row]
+    }
+
     // MARK: Logic
 
     override func enter() {
