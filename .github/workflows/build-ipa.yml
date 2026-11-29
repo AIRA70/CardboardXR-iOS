@@ -48,6 +48,10 @@ jobs:
           test -d "$APP"
           rm -rf out && mkdir -p out/Payload
           cp -R "$APP" out/Payload/
+          # Ad-hoc sign so the binary has a code-signature slot; sideloading tools (Sideloadly,
+          # AltStore) then re-sign it with your Apple ID. Unsigned binaries fail with 0xe8008001.
+          codesign --force --sign - --timestamp=none --generate-entitlement-der out/Payload/CardboardXR.app
+          codesign --verify --verbose=2 out/Payload/CardboardXR.app
           (cd out && zip -qry ../CardboardXR.ipa Payload)
           ls -lh CardboardXR.ipa
 
