@@ -1,0 +1,637 @@
+import SwiftUI
+import UIKit
+import ARKit
+import SceneKit
+import CoreMotion
+import Combine
+import Metal
+
+/// Per-frame layout produced by the renderer and used for input mapping.
+struct FrameLayout {
+    var stereo = false
+    var eyeTan = SIMD2<Float>(0.6, 0.3)   // half-extent tangents of each eye view
+    var viewSize = CGSize(width: 1, height: 1) // points
+}
+
+/// Owns the AR session, the SceneKit world, hand tracking, input routing and the demos.
+final class XRCore: ObservableObject {
+    // MARK: Published UI state
+    @Published var settings: XRSettings = .load() {
+        didSet {
+            guard settings != oldValue else { return }
+            settings.save()
+            settingsChanged(from: oldValue)
+        }
+    }
+    @Published private(set) var currentDemo: DemoID = .lobby
+    @Published var showSettings = false
+    @Published var hint: String?
+    @Published private(set) var status = CoreStatus()
+
+    let pointer = PointerModel()
+    let hover = HoverModel()
+    let mask = HandMaskModel()
+    let hudOffset = HUDOffsetModel()
+    let registry = HUDRegistry()
+
+    // MARK: AR / scene
+    let device: MTLDevice = MTLCreateSystemDefaultDevice()!
+    let session = ARSession()
+    let scene = SCNScene()
+    let contentRoot = SCNNode()
+    let headNode = SCNNode()
+    let eyeL = SCNNode()
+    let eyeR = SCNNode()
+    let eyeMono = SCNNode()
+    let ambientLight = SCNNode()
+    let sunLight = SCNNode()
+    let roomMesh = RoomMesh()
+    let handVisuals = HandVisuals()
+    let hands = HandTracker()
+    private let motion = CMMotionManager()
+
+    private(set) var headTransform = matrix_identity_float4x4
+    private(set) var cameraTransform = matrix_identity_float4x4
+    private(set) var intrinsics = matrix_identity_float3x3
+    private(set) var imageSize = SIMD2<Float>(1920, 1440)
+    private(set) var layout = FrameLayout()
+    private(set) var floorY: Float?
+    private(set) var time: TimeInterval = 0
+    private var lockedPosition: SIMD3<Float>?
+    private var started = false
+    private var frameIndex = 0
+    private var fpsCount = 0
+    private var fpsStamp: CFTimeInterval = 0
+    private var safetyFade: Float = 0
+    private var trackingFade: Float = 0
+    private var uiPinch: [Bool] = [false, false]
+    private var dwellStart: TimeInterval = 0
+    private var dwellFired = false
+    private var touchActive = false
+    private var touchStart = CGPoint.zero
+    private var touchTravelled: CGFloat = 0
+    private var lastHandSeen: TimeInterval = 0
+    private var originalBrightness: CGFloat?
+    private var hintToken = 0
+    private var hudAnchor: (yaw: Float, pitch: Float)?
+    var renderScale: Float = 1
+
+    // MARK: Demos
+    lazy var lobby = LobbyDemo(core: self)
+    lazy var cubes = CubeSandboxDemo(core: self)
+    lazy var paint = PaintDemo(core: self)
+    lazy var portal = PortalDemo(core: self)
+    lazy var rush = OrbRushDemo(core: self)
+    lazy var video = VideoDemo(core: self)
+
+    func demo(_ id: DemoID) -> DemoBase {
+        switch id {
+        case .lobby: return lobby
+        case .cubes: return cubes
+        case .paint: return paint
+        case .portal: return portal
+        case .rush: return rush
+        case .video: return video
+        }
+    }
+
+    var activeDemo: DemoBase { demo(currentDemo) }
+
+    // MARK: Setup
+
+    init() {
+        scene.background.contents = UIColor.clear
+        scene.physicsWorld.gravity = SCNVector3(0, -9.8, 0)
+        scene.physicsWorld.timeStep = 1.0 / 120.0
+        scene.rootNode.addChildNode(contentRoot)
+        scene.rootNode.addChildNode(roomMesh.root)
+        scene.rootNode.addChildNode(handVisuals.root)
+        scene.rootNode.addChildNode(headNode)
+        for n in [eyeL, eyeR, eyeMono] {
+            let c = SCNCamera()
+            c.zNear = 0.01
+            c.zFar = 200
+            c.projectionDirection = .horizontal
+            c.fieldOfView = 60
+            n.camera = c
+            headNode.addChildNode(n)
+        }
+
+        let amb = SCNLight()
+        amb.type = .ambient
+        amb.intensity = 500
+        ambientLight.light = amb
+        scene.rootNode.addChildNode(ambientLight)
+
+        let sun = SCNLight()
+        sun.type = .directional
+        sun.intensity = 900
+        sun.castsShadow = true
+        sun.shadowMode = .deferred
+        sun.shadowColor = UIColor(white: 0, alpha: 0.45)
+        sun.shadowRadius = 6
+        sun.shadowSampleCount = 8
+        sun.shadowMapSize = CGSize(width: 2048, height: 2048)
+        sun.automaticallyAdjustsShadowProjection = true
+        sun.maximumShadowDistance = 6
+        sunLight.light = sun
+        sunLight.simdEulerAngles = SIMD3<Float>(-1.1, 0.5, 0)
+        scene.rootNode.addChildNode(sunLight)
+
+        hands.onMask = { [weak self] img in
+            guard let self else { return }
+            self.mask.image = self.mask.enabled ? img : nil
+        }
+        updateCameraMasks()
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        runSession(reset: true)
+        if motion.isDeviceMotionAvailable {
+            motion.deviceMotionUpdateInterval = 1.0 / 100.0
+            motion.startDeviceMotionUpdates()
+        }
+        let d = activeDemo
+        contentRoot.addChildNode(d.root)
+        d.enter()
+        applyBrightness()
+    }
+
+    func runSession(reset: Bool) {
+        let config = ARWorldTrackingConfiguration()
+        config.planeDetection = [.horizontal, .vertical]
+        config.isAutoFocusEnabled = true
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+        }
+        var semantics: ARConfiguration.FrameSemantics = []
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { semantics.insert(.sceneDepth) }
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) { semantics.insert(.smoothedSceneDepth) }
+        var withPeople = semantics
+        withPeople.insert(.personSegmentationWithDepth)
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(withPeople) {
+            semantics = withPeople
+        } else if semantics.isEmpty && ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentationWithDepth) {
+            semantics = [.personSegmentationWithDepth]
+        }
+        config.frameSemantics = semantics
+        // Prefer the highest-frame-rate 4:3 format for low-latency tracking.
+        if let fmt = ARWorldTrackingConfiguration.supportedVideoFormats
+            .filter({ abs($0.imageResolution.width / $0.imageResolution.height - 4.0 / 3.0) < 0.01 })
+            .max(by: { ($0.framesPerSecond, -$0.imageResolution.width) < ($1.framesPerSecond, -$1.imageResolution.width) }) {
+            config.videoFormat = fmt
+        }
+        status.lidar = semantics.contains(.sceneDepth)
+        status.personSegmentation = semantics.contains(.personSegmentationWithDepth)
+        session.run(config, options: reset ? [.resetTracking, .removeExistingAnchors] : [])
+    }
+
+    // MARK: Demo switching
+
+    func open(_ id: DemoID) {
+        guard id != currentDemo else { return }
+        let old = activeDemo
+        old.exit()
+        old.root.removeFromParentNode()
+        currentDemo = id
+        showSettings = false
+        hover.hoveredID = nil
+        let d = activeDemo
+        contentRoot.addChildNode(d.root)
+        d.enter()
+        updateCameraMasks()
+        if id != .lobby { showHint(id.details, seconds: 6) }
+    }
+
+    func showHint(_ text: String, seconds: Double = 4) {
+        hintToken += 1
+        let token = hintToken
+        hint = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self, self.hintToken == token else { return }
+            self.hint = nil
+        }
+    }
+
+    func recenter() {
+        if !settings.sixDof { lockedPosition = cameraTransform.translation }
+        hudAnchor = nil
+        activeDemo.recenter()
+        showHint("Recentered", seconds: 1.2)
+    }
+
+    func toggleMode() {
+        settings.mode = settings.mode == .handheld ? .cardboard : .handheld
+    }
+
+    private func settingsChanged(from old: XRSettings) {
+        if old.mode != settings.mode {
+            registry.removeAll()
+            hover.hoveredID = nil
+            applyBrightness()
+            if settings.mode == .cardboard { showHint("Put the phone in your viewer. Look at a button and pinch, tap the screen, or hold your gaze to select.", seconds: 6) }
+        }
+        if old.maxBrightness != settings.maxBrightness { applyBrightness() }
+        if old.handOcclusion != settings.handOcclusion { mask.enabled = settings.handOcclusion; if !mask.enabled { mask.image = nil } }
+    }
+
+    private func applyBrightness() {
+        guard let screen = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.screen else { return }
+        if settings.mode == .cardboard && settings.maxBrightness {
+            if originalBrightness == nil { originalBrightness = screen.brightness }
+            screen.brightness = 1.0
+        } else if let b = originalBrightness {
+            screen.brightness = b
+            originalBrightness = nil
+        }
+    }
+
+    /// Which categories each eye renders (stereo video halves, room mesh shadows/occlusion).
+    func updateCameraMasks() {
+        let meshBit = activeDemo.usesRoomMesh ? Category.roomMesh : 0
+        eyeL.camera?.categoryBitMask = Category.base | Category.leftEye | meshBit
+        eyeR.camera?.categoryBitMask = Category.base | Category.rightEye | meshBit
+        eyeMono.camera?.categoryBitMask = Category.base | Category.leftEye | meshBit
+    }
+
+    // MARK: Frame tick (called by the renderer every display frame, on the main thread)
+
+    func tick(frame: ARFrame, now: TimeInterval, dt: Float, layout: FrameLayout) {
+        self.layout = layout
+        time = frame.timestamp
+        frameIndex += 1
+        cameraTransform = frame.camera.transform
+        intrinsics = frame.camera.intrinsics
+        imageSize = SIMD2(Float(frame.camera.imageResolution.width), Float(frame.camera.imageResolution.height))
+
+        // Head pose: ARKit VIO (LiDAR-assisted) + gyro prediction for display latency.
+        var head = cameraTransform
+        if !settings.sixDof {
+            if lockedPosition == nil { lockedPosition = head.translation }
+            head.columns.3 = SIMD4<Float>(lockedPosition!, 1)
+        } else {
+            lockedPosition = nil
+        }
+        if settings.predictMotion, let dm = motion.deviceMotion {
+            let w = dm.rotationRate
+            // CoreMotion device axes -> ARKit landscape-right camera axes.
+            let wc = SIMD3<Float>(Float(-w.y), Float(w.x), Float(w.z))
+            let latency = Float(max(0, min(0.05, now - frame.timestamp))) + 0.012
+            let angle = simd_length(wc) * latency
+            if angle > 1e-5 {
+                head = head * simd_float4x4(simd_quatf(angle: angle, axis: wc / simd_length(wc)))
+            }
+        }
+        headTransform = head
+        headNode.simdTransform = head
+        let half = settings.ipd / 2
+        eyeL.simdPosition = SIMD3<Float>(-half, 0, settings.eyeDepth)
+        eyeR.simdPosition = SIMD3<Float>(half, 0, settings.eyeDepth)
+        eyeMono.simdPosition = .zero
+
+        // Hands
+        hands.submit(frame: frame, maskMaxDepth: 1.0)
+        let events = hands.update(now: frame.timestamp)
+        handVisuals.update(hands: hands.hands, show: settings.showJoints, cameraPosition: head.translation)
+        if hands.anyVisible { lastHandSeen = frame.timestamp }
+
+        if settings.mode == .cardboard { updateHUDAnchor(dt: dt) } else { hudAnchor = nil; hudOffset.set(.zero) }
+        updatePointer(now: frame.timestamp)
+        route(events)
+
+        // Room understanding
+        if frameIndex % 12 == 0 { updateAnchors(frame) }
+        updateLighting(frame)
+        if frameIndex % 3 == 0 { updateSafety(frame) }
+        updateMeshAppearance()
+
+        activeDemo.update(dt: dt)
+
+        // Stats
+        fpsCount += 1
+        if now - fpsStamp > 0.5 {
+            var s = status
+            s.fps = Int(Double(fpsCount) / max(0.001, now - fpsStamp) + 0.5)
+            fpsCount = 0
+            fpsStamp = now
+            s.thermal = ["Nominal", "Fair", "Serious", "Critical"][min(3, ProcessInfo.processInfo.thermalState.rawValue)]
+            s.tracking = trackingText(frame.camera.trackingState)
+            s.meshAnchors = roomMesh.count
+            s.planes = frame.anchors.filter { $0 is ARPlaneAnchor }.count
+            s.handsVisible = frame.timestamp - lastHandSeen < 1.5
+            s.renderScale = renderScale
+            if s != status { status = s }
+        }
+    }
+
+    private func trackingText(_ t: ARCamera.TrackingState) -> String {
+        switch t {
+        case .normal: return "Tracking"
+        case .notAvailable: return "Not available"
+        case .limited(let r):
+            switch r {
+            case .initializing: return "Initializing"
+            case .excessiveMotion: return "Slow down"
+            case .insufficientFeatures: return "Low detail"
+            case .relocalizing: return "Relocalizing"
+            @unknown default: return "Limited"
+            }
+        }
+    }
+
+    // MARK: Pointer, hover and dwell
+
+    /// Gaze point inside the primary stereo HUD canvas (in canvas coordinates).
+    /// The stereo HUD is anchored in the world (lazily following your head), so turning your head moves the
+    /// fixed reticle across it. The gaze point is the canvas centre minus the canvas' on-screen offset.
+    var stereoGazePoint: CGPoint {
+        let c = StereoMath.canvasSize
+        let s = CGFloat(max(0.25, settings.hudScale))
+        let o = hudOffset.offset
+        return CGPoint(x: c.width / 2 - o.width / s, y: c.height / 2 - o.height / s)
+    }
+
+    private func updateHUDAnchor(dt: Float) {
+        let f = headTransform.forward
+        let yaw = atan2(f.x, -f.z)
+        let pitch = asin(clampf(f.y, -1, 1))
+        guard var a = hudAnchor else {
+            hudAnchor = (yaw, pitch)
+            return
+        }
+        var dyaw = yaw - a.yaw
+        while dyaw > .pi { dyaw -= 2 * .pi }
+        while dyaw < -.pi { dyaw += 2 * .pi }
+        var dpitch = pitch - a.pitch
+        // Lazy follow: if you look far away, the HUD drifts back in front of you.
+        let maxYaw: Float = 0.6, maxPitch: Float = 0.45
+        if abs(dyaw) > maxYaw { a.yaw += (dyaw - (dyaw > 0 ? maxYaw : -maxYaw)) * min(1, dt * 4); }
+        if abs(dpitch) > maxPitch { a.pitch += (dpitch - (dpitch > 0 ? maxPitch : -maxPitch)) * min(1, dt * 4) }
+        hudAnchor = a
+        dyaw = yaw - a.yaw
+        while dyaw > .pi { dyaw -= 2 * .pi }
+        while dyaw < -.pi { dyaw += 2 * .pi }
+        dpitch = pitch - a.pitch
+        let ppt = StereoMath.pointsPerTan(settings: settings)
+        hudOffset.set(CGSize(width: -CGFloat(tan(dyaw)) * ppt, height: CGFloat(tan(dpitch)) * ppt))
+    }
+
+    /// Camera-image pixel -> HUD point in phone AR mode.
+    func imageToScreen(_ px: SIMD2<Float>) -> CGPoint {
+        let K = intrinsics
+        let fx = K[0][0], fy = K[1][1], cx = K[2][0], cy = K[2][1]
+        let tx = (px.x - cx) / fx, ty = (px.y - cy) / fy
+        let u = (tx / layout.eyeTan.x + 1) / 2
+        let v = (ty / layout.eyeTan.y + 1) / 2
+        return CGPoint(x: CGFloat(u) * layout.viewSize.width, y: CGFloat(v) * layout.viewSize.height)
+    }
+
+    /// Where the camera image sits in HUD points (phone AR mode), for the hand mask.
+    var monoImageRect: CGRect {
+        let K = intrinsics
+        let fx = K[0][0], fy = K[1][1], cx = K[2][0], cy = K[2][1]
+        let W = layout.viewSize.width, H = layout.viewSize.height
+        let tanX = CGFloat(layout.eyeTan.x), tanY = CGFloat(layout.eyeTan.y)
+        let left = W * (CGFloat(-cx / fx) / tanX + 1) / 2
+        let top = H * (CGFloat(-cy / fy) / tanY + 1) / 2
+        let width = W * CGFloat(imageSize.x / fx) / (2 * tanX)
+        let height = H * CGFloat(imageSize.y / fy) / (2 * tanY)
+        return CGRect(x: left, y: top, width: width, height: height)
+    }
+
+    private func updatePointer(now: TimeInterval) {
+        var p: CGPoint?
+        var pressed = false
+        if settings.mode == .handheld {
+            if let i = hands.primaryIndex {
+                let h = hands.hands[i]
+                p = imageToScreen(h.isPinching ? h.pinchImg : h.image(.indexTip))
+                pressed = h.isPinching
+            }
+        } else {
+            p = stereoGazePoint
+            pressed = hands.hands.contains { $0.visible && $0.isPinching }
+        }
+        pointer.set(p, pressed: pressed)
+
+        let hit = p.flatMap { registry.hit($0) }
+        if hit != hover.hoveredID {
+            hover.hoveredID = hit
+            hover.dwell = 0
+            dwellStart = now
+            dwellFired = false
+        } else if let id = hit, settings.mode == .cardboard, settings.dwellSelect, !dwellFired {
+            let progress = min(1, (now - dwellStart) / 1.3)
+            if progress >= 1 {
+                dwellFired = true
+                hover.dwell = 0
+                fireUI(id)
+            } else if abs(progress - hover.dwell) > 0.04 {
+                hover.dwell = progress
+            }
+        }
+    }
+
+    private func fireUI(_ id: String) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        registry.fire(id)
+    }
+
+    private func route(_ events: [HandEvent]) {
+        for e in events {
+            let hand = hands.hands[e.hand]
+            switch e.kind {
+            case .pinchBegan:
+                let pointerHand = settings.mode == .cardboard || e.hand == hands.primaryIndex
+                if pointerHand, let id = hover.hoveredID {
+                    uiPinch[e.hand] = true
+                    fireUI(id)
+                } else {
+                    uiPinch[e.hand] = false
+                    activeDemo.pinchBegan(hand)
+                }
+            case .pinchMoved:
+                if !uiPinch[e.hand] { activeDemo.pinchMoved(hand) }
+            case .pinchEnded:
+                if !uiPinch[e.hand] { activeDemo.pinchEnded(hand) }
+                uiPinch[e.hand] = false
+            case .palmSummon:
+                showSettings.toggle()
+            }
+        }
+    }
+
+    // MARK: Touch (screen tap = Cardboard button in VR mode)
+
+    func touchChanged(_ p: CGPoint) {
+        if !touchActive {
+            touchActive = true
+            touchStart = p
+            touchTravelled = 0
+            if settings.mode == .handheld {
+                let r = screenRay(p)
+                activeDemo.touchBegan(origin: r.0, direction: r.1)
+            }
+            return
+        }
+        touchTravelled = max(touchTravelled, hypot(p.x - touchStart.x, p.y - touchStart.y))
+        if settings.mode == .handheld {
+            let r = screenRay(p)
+            activeDemo.touchMoved(origin: r.0, direction: r.1)
+        }
+    }
+
+    func touchEnded(_ p: CGPoint) {
+        guard touchActive else { return }
+        touchActive = false
+        let isTap = touchTravelled < 14
+        if settings.mode == .handheld {
+            let r = screenRay(p)
+            activeDemo.touchEnded(origin: r.0, direction: r.1)
+            if isTap { activeDemo.trigger(origin: r.0, direction: r.1) }
+        } else if isTap {
+            if let id = hover.hoveredID { fireUI(id) }
+            else {
+                let g = gazeRay
+                activeDemo.trigger(origin: g.0, direction: g.1)
+            }
+        }
+    }
+
+    // MARK: Rays & raycasts
+
+    var headPosition: SIMD3<Float> { headTransform.translation }
+    var gazeRay: (SIMD3<Float>, SIMD3<Float>) { (headTransform.translation, simd_normalize(headTransform.forward)) }
+
+    func screenRay(_ p: CGPoint) -> (SIMD3<Float>, SIMD3<Float>) {
+        let u = Float(p.x / max(1, layout.viewSize.width)), v = Float(p.y / max(1, layout.viewSize.height))
+        let tx = (2 * u - 1) * layout.eyeTan.x
+        let ty = (1 - 2 * v) * layout.eyeTan.y
+        let dir = simd_normalize(headTransform.transformDirection(SIMD3<Float>(tx, ty, -1)))
+        return (headTransform.translation, dir)
+    }
+
+    /// Ray from an estimated shoulder through the palm, for far pointing with a hand.
+    func handRay(_ h: TrackedHand) -> (SIMD3<Float>, SIMD3<Float>) {
+        let side: Float = h.index == 1 ? 1 : -1
+        let right = simd_normalize(SIMD3<Float>(headTransform.right.x, 0, headTransform.right.z))
+        let shoulder = headTransform.translation + SIMD3<Float>(0, -0.18, 0) + right * (0.17 * side)
+        let target = (h.palm + h.joint(.indexMCP)) / 2
+        return (target, simd_normalize(target - shoulder))
+    }
+
+    /// LiDAR-backed raycast against real surfaces.
+    func raycastReal(origin: SIMD3<Float>, direction: SIMD3<Float>,
+                     alignment: ARRaycastQuery.TargetAlignment = .any) -> (position: SIMD3<Float>, normal: SIMD3<Float>)? {
+        let q = ARRaycastQuery(origin: origin, direction: direction, allowing: .estimatedPlane, alignment: alignment)
+        if let r = session.raycast(q).first {
+            return (r.worldTransform.translation, simd_normalize(r.worldTransform.up))
+        }
+        if let fy = floorY, direction.y < -0.05, alignment != .vertical {
+            let t = (fy - origin.y) / direction.y
+            if t > 0 && t < 10 { return (origin + direction * t, SIMD3<Float>(0, 1, 0)) }
+        }
+        return nil
+    }
+
+    /// Nearest virtual node under `rootNode` hit by a ray, filtered by a predicate on the node.
+    func hitVirtual(origin: SIMD3<Float>, direction: SIMD3<Float>, under root: SCNNode, maxDistance: Float = 10,
+                    where accept: (SCNNode) -> Bool) -> (SCNNode, SIMD3<Float>)? {
+        let to = origin + direction * maxDistance
+        let results = root.hitTestWithSegment(from: SCNVector3(root.simdConvertPosition(origin, from: nil)),
+                                              to: SCNVector3(root.simdConvertPosition(to, from: nil)),
+                                              options: [SCNHitTestOption.searchMode.rawValue: SCNHitTestSearchMode.all.rawValue])
+        var best: (SCNNode, SIMD3<Float>, Float)?
+        for r in results {
+            var n: SCNNode? = r.node
+            while let cur = n, !accept(cur) { n = cur.parent }
+            guard let node = n else { continue }
+            let wp = r.simdWorldCoordinates
+            let d = simd_distance(wp, origin)
+            if best == nil || d < best!.2 { best = (node, wp, d) }
+        }
+        return best.map { ($0.0, $0.1) }
+    }
+
+    // MARK: Room understanding
+
+    private func updateAnchors(_ frame: ARFrame) {
+        let meshes = frame.anchors.compactMap { $0 as? ARMeshAnchor }
+        roomMesh.update(anchors: meshes)
+        let planes = frame.anchors.compactMap { $0 as? ARPlaneAnchor }.filter { $0.alignment == .horizontal }
+        let headY = headTransform.translation.y
+        let floors = planes.filter { p in
+            if case .floor = p.classification { return true }
+            return false
+        }
+        let candidates = floors.isEmpty ? planes.filter { $0.transform.translation.y < headY - 0.7 } : floors
+        if let lowest = candidates.map({ $0.transform.translation.y }).min() {
+            floorY = lowest
+        }
+    }
+
+    private func updateMeshAppearance() {
+        let a: MeshAppearance
+        if settings.showMesh || (currentDemo == .lobby && roomMesh.count < 8) { a = .debug }
+        else if settings.realShadows { a = .shadows }
+        else { a = .invisible }
+        roomMesh.setAppearance(a)
+    }
+
+    private func updateLighting(_ frame: ARFrame) {
+        guard let est = frame.lightEstimate else { return }
+        let k = CGFloat(est.ambientIntensity / 1000)
+        ambientLight.light?.intensity = 420 * k
+        ambientLight.light?.temperature = est.ambientColorTemperature
+        sunLight.light?.intensity = 850 * k
+        sunLight.light?.temperature = est.ambientColorTemperature
+        sunLight.simdPosition = headTransform.translation
+    }
+
+    /// LiDAR safety: if an obstacle is very close while the view is not see-through, fade passthrough in.
+    private func updateSafety(_ frame: ARFrame) {
+        var target: Float = 0
+        if settings.safetyPassthrough, activeDemo.passthroughOpacity < 0.9, let depth = frame.sceneDepth?.depthMap {
+            let seg = frame.segmentationBuffer
+            CVPixelBufferLockBaseAddress(depth, .readOnly)
+            if let seg { CVPixelBufferLockBaseAddress(seg, .readOnly) }
+            defer {
+                CVPixelBufferUnlockBaseAddress(depth, .readOnly)
+                if let seg { CVPixelBufferUnlockBaseAddress(seg, .readOnly) }
+            }
+            if let base = CVPixelBufferGetBaseAddress(depth) {
+                let w = CVPixelBufferGetWidth(depth), h = CVPixelBufferGetHeight(depth)
+                let bpr = CVPixelBufferGetBytesPerRow(depth)
+                let sbase = seg.flatMap { CVPixelBufferGetBaseAddress($0) }
+                let sw = seg.map { CVPixelBufferGetWidth($0) } ?? 1
+                let sh = seg.map { CVPixelBufferGetHeight($0) } ?? 1
+                let sbpr = seg.map { CVPixelBufferGetBytesPerRow($0) } ?? 1
+                var close = 0, total = 0
+                for y in stride(from: h / 5, to: h * 4 / 5, by: 6) {
+                    for x in stride(from: w / 5, to: w * 4 / 5, by: 6) {
+                        if let sbase {
+                            let sx = x * sw / w, sy = y * sh / h
+                            if sbase.load(fromByteOffset: sy * sbpr + sx, as: UInt8.self) > 127 { continue } // your own hand
+                        }
+                        let z = base.load(fromByteOffset: y * bpr + x * 4, as: Float32.self)
+                        total += 1
+                        if z > 0.05 && z < 0.55 { close += 1 }
+                    }
+                }
+                if total > 0 && Float(close) / Float(total) > 0.18 { target = 0.85 }
+            }
+        }
+        safetyFade += (target - safetyFade) * 0.25
+        let limited: Bool
+        if case .normal = frame.camera.trackingState { limited = false } else { limited = true }
+        let tTarget: Float = (limited && activeDemo.passthroughOpacity < 0.9) ? 0.7 : 0
+        trackingFade += (tTarget - trackingFade) * 0.2
+    }
+
+    /// Final passthrough opacity for the compositor.
+    var effectivePassthrough: Float {
+        max(activeDemo.passthroughOpacity, max(safetyFade, trackingFade))
+    }
+}

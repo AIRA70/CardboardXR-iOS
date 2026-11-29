@@ -1,0 +1,5 @@
+build/
+*.xcodeproj/
+out/
+*.ipa
+.DS_Store
