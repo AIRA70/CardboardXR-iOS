@@ -25,7 +25,8 @@ final class XRCore: ObservableObject {
     }
     @Published private(set) var currentDemo: DemoID = .lobby
     @Published var showSettings = false
-    enum RoomState { case scanning, ready }
+    enum RoomState: Equatable { case scanning, building, ready }
+    @Published private(set) var roomBuildProgress: Float = 0
     /// Starts by scanning the room; "OK" locks the scanned mesh in as the room's physics skeleton.
     @Published private(set) var roomState: RoomState = .scanning
     @Published var hint: String?
@@ -323,6 +324,7 @@ final class XRCore: ObservableObject {
         if frameIndex % 3 == 0 { updateSafety(frame) }
         updateMeshAppearance()
 
+        stepRoomBuild()
         activeDemo.update(dt: dt)
 
         // Stats
@@ -654,11 +656,22 @@ final class XRCore: ObservableObject {
     // MARK: Room scan
 
     func confirmRoom() {
+        guard roomState == .scanning else { return }
         let meshes = session.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
-        roomMesh.freeze(anchors: meshes)
-        roomState = .ready
-        Synth.shared.play("start", volume: 0.6)
-        showHint(meshes.isEmpty ? "No LiDAR mesh: using detected surfaces only." : "Room locked in. Pick an experience.", seconds: 3)
+        roomMesh.beginFreeze(anchors: meshes)
+        roomBuildProgress = 0
+        roomState = .building
+    }
+
+    private func stepRoomBuild() {
+        guard roomState == .building else { return }
+        let p = roomMesh.stepFreeze()
+        if abs(p - roomBuildProgress) > 0.04 || p >= 1 { roomBuildProgress = p }
+        if p >= 1 {
+            roomState = .ready
+            Synth.shared.play("start", volume: 0.6)
+            showHint(roomMesh.count == 0 ? "No LiDAR mesh: using detected surfaces only." : "Room locked in. Pick an experience.", seconds: 3)
+        }
     }
 
     func rescanRoom() {

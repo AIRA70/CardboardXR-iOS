@@ -44,6 +44,19 @@ static inline float3 cameraLinear(texture2d<float> camY, texture2d<float> camCbC
     return srgbToLinear(saturate((ycbcrToRGB * float4(y, cbcr, 1.0)).rgb));
 }
 
+// ARKit's people mask is only 256x192: blur it a little and use a smooth threshold so hand edges
+// are soft instead of blocky.
+static inline float softSeg(texture2d<float> seg, sampler s, float2 uv) {
+    float2 texel = 1.0f / float2(seg.get_width(), seg.get_height());
+    float acc = 0.0f;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            acc += seg.sample(s, uv + float2(x, y) * texel * 1.25f).r;
+        }
+    }
+    return smoothstep(0.3f, 0.7f, acc / 9.0f);
+}
+
 // Camera passthrough + SceneKit layer, with LiDAR / people occlusion.
 // In Cardboard mode each eye gets its own view of the room: the camera image is re-projected
 // to the eye position using LiDAR depth, so real and virtual objects line up in stereo.
@@ -74,50 +87,45 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
 
     // Per-eye view, in two layers so nothing warps:
     //  - the room is shifted as one surface at its typical distance (no per-pixel stretching);
-    //  - your hand/body is shifted by its own depth, and wins where it is in front.
-    // Background the camera couldn't see behind your hand is filled from beside the hand.
+    //  - your hand/body is shifted by its own depth and blended in with a soft edge.
+    float2 tcBg = tc, tcH = tc;
+    float wHand = 0.0f;
+    bool hasPeople = u.flags.z > 0.5;
     if (fabs(eyeX) > 1e-4f) {
         float3 eyeP = W * float3(eyeX, 0.0, 0.0);
         float zBg = max(u.extra.z, 0.3f);
         float3 Pb = eyeP + dir * (zBg / max(-dir.z, 1e-3f));
-        float2 tcBg = Pb.xy / max(-Pb.z, 1e-3f);
-        tc = tcBg;
+        tcBg = Pb.xy / max(-Pb.z, 1e-3f);
+        tcH = tcBg;
         float zHand = u.extra.w;
-        if (u.flags.z > 0.5 && zHand > 0.05f) {
+        if (hasPeople && zHand > 0.05f) {
             float3 Ph = eyeP + dir * (zHand / max(-dir.z, 1e-3f));
-            float2 tcH = Ph.xy / max(-Ph.z, 1e-3f);
+            tcH = Ph.xy / max(-Ph.z, 1e-3f);
             float2 huv = saturate(float2(K.z + K.x * tcH.x, K.w - K.y * tcH.y) / imageSize);
-            float pd = personDepth.sample(pnt, huv).r;
-            if (pd > 0.08f && pd < 2.5f) {
-                Ph = eyeP + dir * (pd / max(-dir.z, 1e-3f));
-                tcH = Ph.xy / max(-Ph.z, 1e-3f);
-                huv = saturate(float2(K.z + K.x * tcH.x, K.w - K.y * tcH.y) / imageSize);
-            }
-            if (segmentation.sample(pnt, huv).r > 0.5f) {
-                tc = tcH;
-            } else {
-                float2 buv = saturate(float2(K.z + K.x * tcBg.x, K.w - K.y * tcBg.y) / imageSize);
-                if (segmentation.sample(pnt, buv).r > 0.5f) {
-                    // Disoccluded background: step away from the hand along the parallax direction.
-                    float2 step = (tcBg - tcH);
-                    float len = length(step);
-                    step = (len > 1e-5f) ? step / len : float2(sign(eyeX), 0.0);
-                    float2 best = tcBg;
-                    for (int k = 1; k <= 6; k++) {
-                        float2 cand = tcBg + step * (0.02f * float(k));
-                        float2 cuvk = saturate(float2(K.z + K.x * cand.x, K.w - K.y * cand.y) / imageSize);
-                        if (segmentation.sample(pnt, cuvk).r < 0.5f) { best = cand; break; }
-                    }
-                    tc = best;
-                }
+            wHand = softSeg(segmentation, lin, huv);
+            // Background the camera couldn't see behind your hand: take it from just beside the hand.
+            float2 buv = saturate(float2(K.z + K.x * tcBg.x, K.w - K.y * tcBg.y) / imageSize);
+            float bgIsHand = softSeg(segmentation, lin, buv);
+            if (bgIsHand > 0.01f) {
+                float2 dirStep = tcBg - tcH;
+                float len = length(dirStep);
+                dirStep = (len > 1e-5f) ? dirStep / len : float2(sign(eyeX), 0.0);
+                float shift = max(len * 1.5f, 0.01f);
+                tcBg = tcBg + dirStep * shift * bgIsHand;
             }
         }
+    } else if (hasPeople) {
+        float2 huv = saturate(float2(K.z + K.x * tc.x, K.w - K.y * tc.y) / imageSize);
+        wHand = softSeg(segmentation, lin, huv);
     }
+    tc = (wHand > 0.5f) ? tcH : tcBg;
 
     // True-scale camera coordinates (for occlusion) and displayed (optionally magnified) ones.
-    float2 cuv1 = float2(K.z + K.x * tc.x, K.w - K.y * tc.y) / imageSize;
     float invZoom = u.params.x;
+    float2 cuv1 = float2(K.z + K.x * tc.x, K.w - K.y * tc.y) / imageSize;
     float2 cuv = float2(K.z + K.x * tc.x * invZoom, K.w - K.y * tc.y * invZoom) / imageSize;
+    float2 cuvBg = float2(K.z + K.x * tcBg.x * invZoom, K.w - K.y * tcBg.y * invZoom) / imageSize;
+    float2 cuvH = float2(K.z + K.x * tcH.x * invZoom, K.w - K.y * tcH.y * invZoom) / imageSize;
     float inside = (cuv.x >= 0.0 && cuv.x <= 1.0 && cuv.y >= 0.0 && cuv.y <= 1.0) ? 1.0 : 0.0;
     float inside1 = (cuv1.x >= 0.0 && cuv1.x <= 1.0 && cuv1.y >= 0.0 && cuv1.y <= 1.0) ? 1.0 : 0.0;
 
@@ -137,6 +145,8 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
             acc += cameraLinear(camY, camCbCr, lin, cuv + float2(cos(ang), sin(ang) * 1.33f) * rr);
         }
         cam = acc / 12.0f;
+    } else if (wHand > 0.001f && wHand < 0.999f) {
+        cam = mix(cameraLinear(camY, camCbCr, lin, cuvBg), cameraLinear(camY, camCbCr, lin, cuvH), wHand);
     } else {
         cam = cameraLinear(camY, camCbCr, lin, cuv);
     }
@@ -148,19 +158,21 @@ fragment float4 compositeFragment(VOut in [[stage_in]],
     if (vd <= 0.0f || vz >= 0.999999f) { vd = 1e6f; }
 
     float occ = 0.0;
-    if (u.flags.x > 0.5 && u.flags.z > 0.5 && inside1 > 0.5) {
-        float seg = segmentation.sample(lin, cuv1).r;
+    float segHere = (hasPeople && inside1 > 0.5) ? softSeg(segmentation, lin, cuv1) : 0.0f;
+    if (u.flags.x > 0.5 && segHere > 0.001f) {
         float pd = personDepth.sample(pnt, cuv1).r;
         if (pd > 0.01) {
-            float inFront = smoothstep(-0.01, 0.03, vd - pd);
-            occ = max(occ, seg * inFront);
+            float inFront = smoothstep(-0.03, 0.05, vd - pd);
+            occ = max(occ, segHere * inFront);
         }
     }
+    // Real room surfaces (LiDAR). Your hand is excluded here: its LiDAR depth is coarse and lags,
+    // which made blocky cut-outs; the smooth body mask above handles the hand.
     if (u.flags.y > 0.5 && hasDepth && inside1 > 0.5) {
         float sd = sceneDepth.sample(pnt, cuv1).r;
         if (sd > 0.05) {
-            float inFront = smoothstep(u.extra.x - 0.02, u.extra.x + 0.04, vd - sd);
-            occ = max(occ, inFront);
+            float inFront = smoothstep(u.extra.x - 0.02, u.extra.x + 0.08, vd - sd);
+            occ = max(occ, inFront * (1.0f - segHere));
         }
     }
     float keep = 1.0 - occ;

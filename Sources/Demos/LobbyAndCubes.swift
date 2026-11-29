@@ -9,6 +9,12 @@ final class LobbyDemo: DemoBase {
     override var panelDrop: Float { 0.1 }
 
     override func enter() {
+        if core.roomState == .building {
+            let pct = Int(core.roomBuildProgress * 100)
+            let bar = String(repeating: "█", count: pct / 5) + String(repeating: "░", count: 20 - pct / 5)
+            return [[.label("build.title", "Building your room…", size: 22, bold: true)],
+                    [.label("build.bar", "\(bar)  \(pct)%", size: 14, width: 360)]]
+        }
         if core.roomState == .scanning {
             core.showHint("Scanning your room: walk around and look at the floor, walls and furniture. Press OK when the blue mesh covers your space.", seconds: 8)
         }

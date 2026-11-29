@@ -1,4 +1,5 @@
 import SceneKit
+import QuartzCore
 import ARKit
 import UIKit
 import simd
@@ -333,22 +334,47 @@ final class RoomMesh {
         for (_, v) in nodes { v.node.removeFromParentNode() }
         nodes.removeAll()
         frozen = false
+        freezeQueue.removeAll()
     }
 
-    /// Lock the scanned room in: rebuild every chunk once and turn it into static physics.
-    func freeze(anchors: [ARMeshAnchor]) {
-        frozen = false
-        update(anchors: anchors, maxRebuilds: Int.max)
-        for (_, v) in nodes {
-            guard let geo = v.node.geometry else { continue }
+    private var freezeQueue: [ARMeshAnchor] = []
+    private var freezeTotal = 0
+
+    /// Start locking the scanned room in. The work is spread over frames by `stepFreeze`, so the app
+    /// never stalls (building collision shapes for a whole room at once froze it).
+    func beginFreeze(anchors: [ARMeshAnchor]) {
+        frozen = true            // stop live updates
+        freezeQueue = anchors
+        freezeTotal = max(1, anchors.count)
+        let keep = Set(anchors.map { $0.identifier })
+        for (id, v) in nodes where !keep.contains(id) {
+            v.node.removeFromParentNode()
+            nodes[id] = nil
+        }
+    }
+
+    /// Process a few chunks within a time budget. Returns progress 0…1 (1 = done).
+    func stepFreeze(budget: CFTimeInterval = 0.004) -> Float {
+        let start = CACurrentMediaTime()
+        while let a = freezeQueue.first, CACurrentMediaTime() - start < budget {
+            freezeQueue.removeFirst()
+            guard let geo = GeometryBuilder.mesh(from: a) else { continue }
+            geo.firstMaterial = materials[appearance]!
+            let node = nodes[a.identifier]?.node ?? SCNNode()
+            node.geometry = geo
+            node.simdTransform = a.transform
+            node.setCategory(Category.roomMesh, recursive: false)
+            node.castsShadow = false
             let shape = SCNPhysicsShape(geometry: geo, options: [.type: SCNPhysicsShape.ShapeType.concavePolyhedron])
             let body = SCNPhysicsBody(type: .static, shape: shape)
             body.friction = 0.9
             body.restitution = 0.15
             PhysicsMask.configureRoom(body)
-            v.node.physicsBody = body
+            node.physicsBody = body
+            if node.parent == nil { root.addChildNode(node) }
+            nodes[a.identifier] = (node, ObjectIdentifier(a.geometry))
         }
-        frozen = true
+        return freezeQueue.isEmpty ? 1 : 1 - Float(freezeQueue.count) / Float(freezeTotal)
     }
 
     /// Bounding box of the scanned room (world space).
