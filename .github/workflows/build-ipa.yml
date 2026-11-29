@@ -42,32 +42,42 @@ jobs:
           echo "Build succeeded"
           grep -E "\.swift:[0-9]+:[0-9]+: warning:" build.log | sort -u | head -60 || true
 
-      - name: Package IPA
+      - name: Install ldid
+        run: brew install ldid || true
+
+      - name: Package IPAs (three signing variants)
         run: |
           APP=build/Build/Products/Release-iphoneos/CardboardXR.app
           test -d "$APP"
-          rm -rf out && mkdir -p out/Payload
-          cp -R "$APP" out/Payload/
-          # Ad-hoc sign so the binary has a code-signature slot; sideloading tools (Sideloadly,
-          # AltStore) then re-sign it with your Apple ID. Unsigned binaries fail with 0xe8008001.
-          codesign --force --sign - --timestamp=none --generate-entitlement-der out/Payload/CardboardXR.app
-          codesign --verify --verbose=2 out/Payload/CardboardXR.app
-          # Drop the ad-hoc resource seal: Sideloadly writes a fresh one (a stale one causes 0xe8008017).
-          rm -rf out/Payload/CardboardXR.app/_CodeSignature
-          (cd out && zip -qry ../CardboardXR.ipa Payload)
-          ls -lh CardboardXR.ipa
+          pack() { # $1 = output name, $2 = variant
+            rm -rf out && mkdir -p out/Payload
+            cp -R "$APP" out/Payload/
+            A=out/Payload/CardboardXR.app
+            case "$2" in
+              adhoc)    codesign --force --sign - --timestamp=none "$A" ;;
+              ldid)     codesign --remove-signature "$A/CardboardXR" || true; ldid -S "$A/CardboardXR" ;;
+              unsigned) codesign --remove-signature "$A/CardboardXR" || true ;;
+            esac
+            rm -rf "$A/_CodeSignature"
+            (cd out && zip -qrX "../$1" Payload)
+            ls -lh "$1"
+          }
+          pack CardboardXR.ipa adhoc
+          pack CardboardXR-ldid.ipa ldid
+          pack CardboardXR-unsigned.ipa unsigned
+          cp CardboardXR.ipa CardboardXR-adhoc.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: CardboardXR-ipa
-          path: CardboardXR.ipa
+          path: CardboardXR*.ipa
 
       - name: Publish release with the IPA
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "build-${{ github.run_number }}" CardboardXR.ipa \
+          gh release create "build-${{ github.run_number }}" CardboardXR.ipa CardboardXR-ldid.ipa CardboardXR-unsigned.ipa \
             --title "CardboardXR build ${{ github.run_number }}" \
             --notes "Unsigned IPA. Install with Sideloadly or AltStore (see README)." || true
 
