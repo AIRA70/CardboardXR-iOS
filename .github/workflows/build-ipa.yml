@@ -45,41 +45,32 @@ jobs:
       - name: Install ldid
         run: brew install ldid || true
 
-      - name: Package IPAs (three signing variants)
+      - name: Package IPA (ldid-signed, the format Sideloadly accepts)
         run: |
           APP=build/Build/Products/Release-iphoneos/CardboardXR.app
           test -d "$APP"
-          pack() { # $1 = output name, $2 = variant
-            rm -rf out && mkdir -p out/Payload
-            cp -R "$APP" out/Payload/
-            A=out/Payload/CardboardXR.app
-            case "$2" in
-              adhoc)    codesign --force --sign - --timestamp=none "$A" ;;
-              ldid)     codesign --remove-signature "$A/CardboardXR" || true; ldid -S "$A/CardboardXR" ;;
-              unsigned) codesign --remove-signature "$A/CardboardXR" || true ;;
-            esac
-            rm -rf "$A/_CodeSignature"
-            (cd out && zip -qrX "../$1" Payload)
-            ls -lh "$1"
-          }
-          pack CardboardXR.ipa adhoc
-          pack CardboardXR-ldid.ipa ldid
-          pack CardboardXR-unsigned.ipa unsigned
-          cp CardboardXR.ipa CardboardXR-adhoc.ipa
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          A=out/Payload/CardboardXR.app
+          codesign --remove-signature "$A/CardboardXR" || true
+          ldid -S "$A/CardboardXR"
+          rm -rf "$A/_CodeSignature"
+          (cd out && zip -qrXD ../CardboardXR.ipa Payload)
+          ls -lh CardboardXR.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: CardboardXR-ipa
-          path: CardboardXR*.ipa
+          path: CardboardXR.ipa
 
       - name: Publish release with the IPA
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "build-${{ github.run_number }}" CardboardXR.ipa CardboardXR-ldid.ipa CardboardXR-unsigned.ipa \
+          gh release create "build-${{ github.run_number }}" CardboardXR.ipa \
             --title "CardboardXR build ${{ github.run_number }}" \
-            --notes "Unsigned IPA. Install with Sideloadly or AltStore (see README)." || true
+            --notes "Unsigned IPA. ldid-signed IPA. Install with Sideloadly (see README)." || true
 
       - name: Upload build log
         if: always()
