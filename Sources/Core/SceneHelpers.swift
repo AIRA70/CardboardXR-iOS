@@ -61,6 +61,9 @@ enum Mat {
         let m = SCNMaterial()
         m.lightingModel = .shadowOnly
         m.isDoubleSided = false
+        // Shadows only: the frozen scan no longer hides things behind it. Live LiDAR does the
+        // masking every frame instead (it sees what's really there right now, hands included).
+        m.writesToDepthBuffer = false
         return m
     }
 

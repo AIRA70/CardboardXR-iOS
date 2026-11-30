@@ -26,9 +26,9 @@ final class LobbyDemo: DemoBase {
         if core.roomState == .scanning {
             let detail: String
             if !s.lidar { detail = "No LiDAR on this phone: only flat surfaces will be found." }
-            else { detail = "\(s.meshAnchors) mesh pieces · \(s.planes) surfaces · tracking: \(s.tracking)" }
+            else { detail = "\(s.meshAnchors) mesh pieces · \(s.planes) surfaces · \(c.lights.foundCount) lights · tracking: \(s.tracking)" }
             return [[.label("scan.title", "Scan your room", size: 24, bold: true)],
-                    [.label("scan.help", "Walk around slowly and look at the floor, walls, tables and furniture. The blue mesh shows what LiDAR has scanned.", size: 13, width: 460)],
+                    [.label("scan.help", "Walk around slowly and look at the floor, walls, tables and furniture. The blue mesh shows what LiDAR has scanned. Look at your lamps, ceiling lights and windows too: each light found gets a glowing marker and will cast shadows.", size: 13, width: 460)],
                     [.label("scan.stats", detail, size: 13, width: 460)],
                     [.button("scan.ok", "OK: use this room", symbol: "checkmark", selected: true, tint: .systemGreen) { [weak c] in c?.confirmRoom() }]]
         }

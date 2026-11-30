@@ -24,6 +24,8 @@ class DemoBase: ObservableObject {
     var panelDrop: Float { 0.28 }
     /// Show the 3D collider hand and enable grabbing physics objects.
     var usesPhysicsHands: Bool { false }
+    /// Holding an open palm still brings the panel back (off in games where an open hand does something).
+    var allowsPalmSummon: Bool { true }
 
     func enter() {}
     func exit() {}

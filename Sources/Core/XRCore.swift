@@ -53,6 +53,7 @@ final class XRCore: ObservableObject {
     let physicsHand = PhysicsHand()
     let handVisuals = HandVisuals()
     let hands = HandTracker()
+    let lights = LightFinder()
     private let gyro = GyroHistory()
     private var smoother = PoseSmoother()
 
@@ -93,6 +94,7 @@ final class XRCore: ObservableObject {
     lazy var paint = PaintDemo(core: self)
     lazy var portal = PortalDemo(core: self)
     lazy var video = VideoDemo(core: self)
+    lazy var blaster = RepulsorDemo(core: self)
 
     func demo(_ id: DemoID) -> DemoBase {
         switch id {
@@ -101,6 +103,7 @@ final class XRCore: ObservableObject {
         case .paint: return paint
         case .portal: return portal
         case .video: return video
+        case .blaster: return blaster
         }
     }
 
@@ -118,6 +121,8 @@ final class XRCore: ObservableObject {
         scene.rootNode.addChildNode(physicsHand.root)
         scene.physicsWorld.contactDelegate = physicsHand
         scene.rootNode.addChildNode(handVisuals.root)
+        scene.rootNode.addChildNode(lights.markers)
+        scene.rootNode.addChildNode(lights.lightsRoot)
         scene.rootNode.addChildNode(headNode)
         for n in [eyeL, eyeR, eyeMono] {
             let c = SCNCamera()
@@ -316,6 +321,7 @@ final class XRCore: ObservableObject {
 
         // Room understanding
         if frameIndex % 12 == 0 { updateAnchors(frame) }
+        if roomState == .scanning { lights.observe(frame: frame, floorY: floorY) }
         updateLighting(frame)
         if frameIndex % 3 == 0 { updateSafety(frame) }
         updateMeshAppearance()
@@ -436,7 +442,7 @@ final class XRCore: ObservableObject {
                 if !uiPinch[e.hand] { activeDemo.pinchEnded(hand) }
                 uiPinch[e.hand] = false
             case .palmSummon:
-                ui.summon()
+                if activeDemo.allowsPalmSummon { ui.summon() }
             }
         }
     }
@@ -565,7 +571,11 @@ final class XRCore: ObservableObject {
         let shadows = settings.realShadows && activeDemo.usesRoomMesh && roomState == .ready
         // Shadows land on the scanned room mesh; detected surfaces only catch them if there is no mesh.
         planeColliders.shadows = shadows && roomMesh.count == 0
-        if sunLight.light?.castsShadow != shadows { sunLight.light?.castsShadow = shadows }
+        // Real light sources found during the scan cast the shadows; otherwise light from above.
+        let sunShadows = shadows && lights.placed.isEmpty
+        if sunLight.light?.castsShadow != sunShadows { sunLight.light?.castsShadow = sunShadows }
+        lights.setShadows(shadows)
+        lights.markers.isHidden = roomState != .scanning
     }
 
     private func updateLighting(_ frame: ARFrame) {
@@ -573,8 +583,9 @@ final class XRCore: ObservableObject {
         let k = CGFloat(est.ambientIntensity / 1000)
         ambientLight.light?.intensity = 420 * k
         ambientLight.light?.temperature = est.ambientColorTemperature
-        sunLight.light?.intensity = 850 * k
+        sunLight.light?.intensity = (lights.placed.isEmpty ? 850 : 300) * k
         sunLight.light?.temperature = est.ambientColorTemperature
+        lights.setIntensity(scale: k, temperature: est.ambientColorTemperature)
         sunLight.simdPosition = headTransform.translation
     }
 
@@ -635,11 +646,17 @@ final class XRCore: ObservableObject {
             room.sort()
             roomDepth += (room[room.count / 2] - roomDepth) * 0.15
         }
-        if hand.isEmpty { handDepth = 0 }
-        else {
-            hand.sort()
-            let m = hand[hand.count / 2]
-            handDepth = handDepth == 0 ? m : handDepth + (m - handDepth) * 0.5
+        // Hand layer depth: the nearest tracked hand's palm, in camera space.
+        hand.removeAll()
+        let toCam = frame.camera.transform.inverse
+        for h in hands.hands where h.visible {
+            let c = toCam * SIMD4<Float>(h.palm, 1)
+            if -c.z > 0.08 && -c.z < 1.2 { hand.append(-c.z) }
+        }
+        if let m = hand.min() {
+            handDepth = handDepth == 0 ? m : handDepth + (m - handDepth) * 0.6
+        } else {
+            handDepth = 0
         }
         if settings.safetyPassthrough, activeDemo.passthroughOpacity < 0.9, total > 0, Float(close) / Float(total) > 0.18 { target = 0.85 }
         safetyFade += (target - safetyFade) * 0.25
@@ -666,12 +683,19 @@ final class XRCore: ObservableObject {
         if p >= 1 {
             roomState = .ready
             Synth.shared.play("start", volume: 0.6)
-            showHint(roomMesh.count == 0 ? "No LiDAR mesh: using detected surfaces only." : "Room locked in. Pick an experience.", seconds: 3)
+            var center = headPosition
+            if let b = roomMesh.bounds { center = (b.min + b.max) / 2 }
+            center.y = floorY ?? roomMesh.bounds?.min.y ?? (headPosition.y - 1.4)
+            let n = lights.placeLights(roomCenter: center, shadows: settings.realShadows)
+            let lightText = n == 0 ? "No bright lights found, using light from above." : (n == 1 ? "1 light source placed." : "\(n) light sources placed.")
+            showHint(roomMesh.count == 0 ? "No LiDAR mesh: using detected surfaces only. " + lightText : "Room locked in. " + lightText, seconds: 4)
         }
     }
 
     func rescanRoom() {
         roomMesh.clear()
+        lights.reset()
+        lights.markers.isHidden = false
         roomState = .scanning
         showSettings = false
         if currentDemo != .lobby { open(.lobby) } else { ui.place() }
@@ -760,7 +784,8 @@ final class XRCore: ObservableObject {
         rows.append(tabRow)
         switch settingsTab {
         case 0:
-            rows.append([toggle("set.safety", "Safety view", "exclamationmark.shield", s.safetyPassthrough) { $0.safetyPassthrough.toggle() }])
+            rows.append([toggle("set.handocc", "Depth masking", "hand.raised.slash", s.handOcclusion) { $0.handOcclusion.toggle() },
+                         toggle("set.safety", "Safety view", "exclamationmark.shield", s.safetyPassthrough) { $0.safetyPassthrough.toggle() }])
             rows.append([toggle("set.shadows", "Real shadows", "shadow", s.realShadows) { $0.realShadows.toggle() },
                          toggle("set.mesh", "Room mesh", "square.grid.3x3", s.showMesh) { $0.showMesh.toggle() },
                          toggle("set.joints", "Hand skeleton", "hand.raised", s.showJoints) { $0.showJoints.toggle() }])

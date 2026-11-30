@@ -6,11 +6,11 @@ import simd
 // MARK: - Demos
 
 enum DemoID: String, CaseIterable, Identifiable, Codable {
-    case lobby, cubes, paint, portal, video
+    case lobby, cubes, paint, portal, video, blaster
 
     var id: String { rawValue }
 
-    static var experiences: [DemoID] { [.cubes, .paint, .portal, .video] }
+    static var experiences: [DemoID] { [.cubes, .paint, .blaster, .portal, .video] }
 
     var title: String {
         switch self {
@@ -19,6 +19,7 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         case .paint: return "Air Paint"
         case .portal: return "Portal"
         case .video: return "360 Video"
+        case .blaster: return "Repulsor"
         }
     }
 
@@ -29,6 +30,7 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         case .paint: return "Paint in the air with your hand"
         case .portal: return "A doorway on your floor into another world"
         case .video: return "360 and VR180 videos all around you"
+        case .blaster: return "Open your hand to fire. Tiny invaders are coming for you"
         }
     }
 
@@ -44,6 +46,8 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
             return "Open a doorway on your floor and walk through it into another world, then look back at your room through the door."
         case .video:
             return "Watch 360 and VR180 videos, 2D or 3D, all around you. Tap the video for the controls. Plays videos copied to the phone or linked from Google Drive."
+        case .blaster:
+            return "Tiny invaders pour out across your room and run at you. Hold your hand out, open it wide with your palm facing them, and a repulsor beam fires from your palm. Close your hand to stop. Don't let them reach you."
         }
     }
 
@@ -54,6 +58,7 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         case .paint: return "paintbrush.pointed.fill"
         case .portal: return "door.left.hand.open"
         case .video: return "pano.fill"
+        case .blaster: return "hand.raised.fingers.spread.fill"
         }
     }
 
@@ -64,6 +69,7 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         case .paint: return .pink
         case .portal: return .cyan
         case .video: return .blue
+        case .blaster: return .yellow
         }
     }
 
@@ -74,12 +80,13 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         case .paint: return .systemPink
         case .portal: return .systemCyan
         case .video: return .systemBlue
+        case .blaster: return .systemYellow
         }
     }
 
     var wantsHands: Bool {
         switch self {
-        case .cubes, .paint: return true
+        case .cubes, .paint, .blaster: return true
         default: return false
         }
     }

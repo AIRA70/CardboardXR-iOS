@@ -166,6 +166,7 @@ enum HandWorker {
             for j in 0..<HandJoint.count where hand.conf[j] > 0 {
                 var z = d[j] > 0.05 ? d[j] : palmDepth
                 z = clampf(z, palmDepth - 0.12, palmDepth + 0.05)
+                z += 0.007   // LiDAR sees the skin; the joint is inside the finger
                 let px = hand.img[j]
                 let x = (px.x - cx) / fx * z
                 let y = -(px.y - cy) / fy * z
@@ -228,8 +229,10 @@ enum HandWorker {
                 }
             }
             if !vals.isEmpty {
+                // Fingers are thin next to LiDAR's 7-pixel cells: take the near side of the window,
+                // which is the hand rather than the wall behind it.
                 let s = vals.sorted()
-                return s[Int(Float(s.count - 1) * 0.3)]
+                return s[Int(Float(s.count - 1) * 0.2)]
             }
         }
         return 0
@@ -281,6 +284,10 @@ struct TrackedHand {
     let index: Int                 // 0 = left slot, 1 = right slot
     var visible = false
     var joints = [SIMD3<Float>](repeating: .zero, count: HandJoint.count)
+    /// Filtered joints at the time of the camera frame they were measured in.
+    var measured = [SIMD3<Float>](repeating: .zero, count: HandJoint.count)
+    /// Per-joint velocity (m/s), used to carry the hand forward to the frame on screen.
+    var jointVelocity = [SIMD3<Float>](repeating: .zero, count: HandJoint.count)
     var img = [SIMD2<Float>](repeating: .zero, count: HandJoint.count)
     var isPinching = false
     var pinchPoint = SIMD3<Float>(repeating: 0)
@@ -320,8 +327,9 @@ final class HandTracker {
     private var lastSubmit: TimeInterval = 0
 
     func submit(frame: ARFrame, wantMask: Bool, maskMaxDepth: Float) {
-        // ~30 Hz is plenty for hands and halves the Vision load.
-        guard !busy, frame.timestamp - lastSubmit > 0.03 else { return }
+        // Every camera frame the tracker can keep up with (60 Hz on recent iPhones): less lag
+        // between your real hand and the 3D hand.
+        guard !busy, frame.timestamp - lastSubmit > 0.012 else { return }
         busy = true
         lastSubmit = frame.timestamp
         let input = HandInput(
@@ -369,8 +377,17 @@ final class HandTracker {
             lastBatchTime[slot] = batch.timestamp
             if !hand.visible { for j in 0..<HandJoint.count { filters[slot][j].reset() } }
 
+            let wasVisible = hand.visible
             for j in 0..<HandJoint.count {
-                hand.joints[j] = filters[slot][j].filter(raw.world[j], dt: max(dt, 1.0 / 120))
+                let f = filters[slot][j].filter(raw.world[j], dt: max(dt, 1.0 / 120))
+                if wasVisible {
+                    let v = (f - hand.measured[j]) / max(dt, 1.0 / 120)
+                    hand.jointVelocity[j] = hand.jointVelocity[j] * 0.4 + v * 0.6
+                } else {
+                    hand.jointVelocity[j] = .zero
+                }
+                hand.measured[j] = f
+                hand.joints[j] = f
                 hand.img[j] = raw.img[j]
             }
             let newPalm = HandJoint.palm.reduce(SIMD3<Float>(repeating: 0)) { $0 + hand.joint($1) } / Float(HandJoint.palm.count)
@@ -417,6 +434,21 @@ final class HandTracker {
         var events = pendingEvents
         pendingEvents.removeAll()
         for slot in 0..<2 where hands[slot].visible {
+            // Carry the hand forward from the frame it was measured in to the frame being shown,
+            // so the 3D hand sits on your real hand instead of trailing it.
+            let lag = Float(min(0.05, max(0, now - hands[slot].lastSeen)))
+            if lag > 0 {
+                var h = hands[slot]
+                for j in 0..<HandJoint.count {
+                    var v = h.jointVelocity[j]
+                    let sp = simd_length(v)
+                    if sp > 2.5 { v *= 2.5 / sp }
+                    h.joints[j] = h.measured[j] + v * lag
+                }
+                h.palm = HandJoint.palm.reduce(SIMD3<Float>(repeating: 0)) { $0 + h.joint($1) } / Float(HandJoint.palm.count)
+                h.pinchPoint = (h.joint(.thumbTip) + h.joint(.indexTip)) / 2
+                hands[slot] = h
+            }
             if now - hands[slot].lastSeen > 0.3 {
                 if hands[slot].isPinching { events.append(HandEvent(hand: slot, kind: .pinchEnded)) }
                 hands[slot].visible = false

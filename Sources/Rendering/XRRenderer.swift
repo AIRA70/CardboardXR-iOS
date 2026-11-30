@@ -28,6 +28,9 @@ final class XRRenderer: NSObject, MTKViewDelegate {
     private let queue: MTLCommandQueue
     private let scn: SCNRenderer
     private let compositePSO: MTLRenderPipelineState
+    private let refinePSO: MTLComputePipelineState
+    private var refined: MTLTexture?
+    private var refinedStamp: TimeInterval = -1
     private let distortPSO: MTLRenderPipelineState
     private var textureCache: CVMetalTextureCache?
     private let dummyR8: MTLTexture
@@ -65,6 +68,9 @@ final class XRRenderer: NSObject, MTKViewDelegate {
         guard let c = pipeline("compositeFragment"), let d = pipeline("distortFragment") else { return nil }
         compositePSO = c
         distortPSO = d
+        guard let rf = lib.makeFunction(name: "refineDepth"),
+              let rp = try? dev.makeComputePipelineState(function: rf) else { return nil }
+        refinePSO = rp
 
         func dummy(_ fmt: MTLPixelFormat, bytes: [UInt8]) -> MTLTexture {
             let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: 1, height: 1, mipmapped: false)
@@ -226,13 +232,32 @@ final class XRRenderer: NSObject, MTKViewDelegate {
 
         guard let y = texture(frame.capturedImage, .r8Unorm, plane: 0),
               let cbcr = texture(frame.capturedImage, .rg8Unorm, plane: 1) else { return }
-        let seg = texture(frame.segmentationBuffer, .r8Unorm, plane: 0)
-        let pdepth = texture(frame.estimatedDepthData, .r32Float, plane: 0)
-        let sdepth = texture((frame.smoothedSceneDepth ?? frame.sceneDepth)?.depthMap, .r32Float, plane: 0)
+        // Live depth for this camera frame (raw, not the temporally smoothed map, so moving hands
+        // don't leave a lagging mask behind), refined to 640x480 along the camera image's edges.
+        let sceneDepth = frame.sceneDepth ?? frame.smoothedSceneDepth
+        let sdepth = texture(sceneDepth?.depthMap, .r32Float, plane: 0)
+        let sconf = texture(sceneDepth?.confidenceMap, .r8Unorm, plane: 0)
         var keepAlive: [CVMetalTexture] = [y.1, cbcr.1]
-        if let seg { keepAlive.append(seg.1) }
-        if let pdepth { keepAlive.append(pdepth.1) }
         if let sdepth { keepAlive.append(sdepth.1) }
+        if let sconf { keepAlive.append(sconf.1) }
+        if refined == nil {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: 640, height: 480, mipmapped: false)
+            td.usage = [.shaderRead, .shaderWrite]
+            td.storageMode = .private
+            refined = device.makeTexture(descriptor: td)
+        }
+        if let sdepth, let refined, frame.timestamp != refinedStamp, let ce = cb.makeComputeCommandEncoder() {
+            refinedStamp = frame.timestamp
+            ce.setComputePipelineState(refinePSO)
+            ce.setTexture(sdepth.0, index: 0)
+            ce.setTexture(sconf?.0 ?? dummyR8, index: 1)
+            ce.setTexture(y.0, index: 2)
+            ce.setTexture(refined, index: 3)
+            let tg = MTLSize(width: 16, height: 16, depth: 1)
+            ce.dispatchThreadgroups(MTLSize(width: (640 + 15) / 16, height: (480 + 15) / 16, depth: 1), threadsPerThreadgroup: tg)
+            ce.endEncoding()
+        }
+        let hasDepth = sdepth != nil && refined != nil
 
         let s = core.settings
         let demo = core.activeDemo
@@ -278,18 +303,15 @@ final class XRRenderer: NSObject, MTKViewDelegate {
             enc.setFragmentTexture(cbcr.0, index: 1)
             enc.setFragmentTexture(t.color, index: 2)
             enc.setFragmentTexture(t.depth, index: 3)
-            enc.setFragmentTexture(seg?.0 ?? dummyR8, index: 4)
-            enc.setFragmentTexture(pdepth?.0 ?? dummyR32, index: 5)
-            enc.setFragmentTexture(sdepth?.0 ?? dummyR32, index: 6)
+            enc.setFragmentTexture(hasDepth ? refined! : dummyR32, index: 4)
             let zoom = layout.stereo ? max(0.5, s.passthroughZoom) : 1
             var u = CompositeUniforms(
                 tanAndImage: SIMD4(layout.eyeTan.x, layout.eyeTan.y, imgSize.x, imgSize.y),
                 intrinsics: intr,
                 params: SIMD4(1 / zoom, core.effectivePassthrough, calib.x, calib.y),
-                // Masking (hand / room occlusion) is off: 3D content and the panel always draw on top.
-                flags: SIMD4(0, 0, 0, sdepth != nil ? 1 : 0),
-                extra: SIMD4(0.03, layout.stereo ? (i == 0 ? -s.ipd / 2 : s.ipd / 2) : 0, core.roomDepth, core.handDepth),
-                rot0: SIMD4(warp.columns.0, 0),
+                flags: SIMD4((s.handOcclusion && demo.environmentOcclusion) ? 1 : 0, 0, 1, hasDepth ? 1 : 0),
+                extra: SIMD4(0.015, layout.stereo ? (i == 0 ? -s.ipd / 2 : s.ipd / 2) : 0, core.roomDepth, core.handDepth),
+                rot0: SIMD4(warp.columns.0, layout.stereo ? s.eyeDepth : 0),
                 rot1: SIMD4(warp.columns.1, 0),
                 rot2: SIMD4(warp.columns.2, 0))
             enc.setFragmentBytes(&u, length: MemoryLayout<CompositeUniforms>.stride, index: 0)
