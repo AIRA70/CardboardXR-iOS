@@ -14,11 +14,20 @@ import simd
 final class LightFinder {
     struct Cluster {
         var sum: SIMD3<Float>
+        var sumSq: SIMD3<Float> = .zero
         var weight: Float
         var views: Int
         var lastView: TimeInterval
         var position: SIMD3<Float> { sum / max(weight, 1e-3) }
+        /// How scattered the hits are (m). A real light lands in the same place from every
+        /// viewpoint; reflections and bright walls smear around.
+        var spread: Float {
+            let m = position
+            let v = sumSq / max(weight, 1e-3) - m * m
+            return sqrt(max(0, v.x) + max(0, v.y) + max(0, v.z))
+        }
     }
+    private var floorY: Float?
 
     private(set) var clusters: [Cluster] = []
     /// Glowing markers shown while scanning, one per light found so far.
@@ -47,6 +56,7 @@ final class LightFinder {
         if case .normal = frame.camera.trackingState {} else { return }
         lastRun = frame.timestamp
         busy = true
+        if let floorY { self.floorY = floorY }
         let image = frame.capturedImage
         let depth = frame.sceneDepth?.depthMap
         let conf = frame.sceneDepth?.confidenceMap
@@ -82,7 +92,9 @@ final class LightFinder {
             }
         }
         let mean = Float(total) / Float(max(1, n))
-        let threshold = UInt8(min(252, max(236, mean * 2.6)))
+        // Only pixels that are blown out AND far brighter than the room: the light itself, not a
+        // white wall or a sunny patch.
+        let threshold = UInt8(min(253, max(249, mean * 3.0)))
 
         var px: [SIMD2<Int>] = []
         for y in stride(from: step / 2, to: h, by: step) {
@@ -91,6 +103,8 @@ final class LightFinder {
             }
         }
         // A frame that is mostly blown out (pointing at a window up close) still counts, but capped.
+        // Most of the frame blown out = pointing at a bright area, not at a lamp: ignore the frame.
+        if px.count > 2500 { return [] }
         if px.count > 600 { px = Array(px.shuffled().prefix(600)) }
         if px.isEmpty { return [] }
 
@@ -142,11 +156,12 @@ final class LightFinder {
                 if d < bestD { bestD = d; best = i }
             }
             if best >= 0 {
+                clusters[best].sumSq += p * p
                 clusters[best].sum += p
                 clusters[best].weight += 1
                 touched.insert(best)
             } else if clusters.count < 32 {
-                clusters.append(Cluster(sum: p, weight: 1, views: 0, lastView: 0))
+                clusters.append(Cluster(sum: p, sumSq: p * p, weight: 1, views: 0, lastView: 0))
                 touched.insert(clusters.count - 1)
             }
         }
@@ -161,6 +176,7 @@ final class LightFinder {
             while j < clusters.count {
                 if simd_distance(clusters[i].position, clusters[j].position) < 0.5 {
                     clusters[i].sum += clusters[j].sum
+                    clusters[i].sumSq += clusters[j].sumSq
                     clusters[i].weight += clusters[j].weight
                     clusters[i].views = max(clusters[i].views, clusters[j].views)
                     clusters.remove(at: j)
@@ -171,10 +187,28 @@ final class LightFinder {
     }
 
     /// Clusters seen from several moments of the scan, strongest first (at most 3).
+    /// The room's real lights: the dominant one, plus others only if they are nearly as strong.
+    /// Seen from several moments of the scan, tightly clustered, and lights up high count extra
+    /// (glare on a desk or floor doesn't).
     func strongClusters() -> [Cluster] {
-        let sorted = clusters.filter { $0.views >= 3 && $0.weight >= 12 }.sorted { $0.weight > $1.weight }
+        let fy = floorY
+        func score(_ c: Cluster) -> Float {
+            var s = c.weight * Float(min(c.views, 20))
+            if let fy {
+                let h = c.position.y - fy
+                if h > 1.7 { s *= 2.0 } else if h < 1.0 { s *= 0.3 }
+            }
+            return s
+        }
+        let sorted = clusters.filter { $0.views >= 5 && $0.weight >= 20 && $0.spread < 0.35 }
+            .sorted { score($0) > score($1) }
         guard let top = sorted.first else { return [] }
-        return Array(sorted.filter { $0.weight >= top.weight * 0.2 }.prefix(3))
+        let topScore = score(top)
+        var out = [top]
+        for c in sorted.dropFirst() where score(c) >= topScore * 0.6 && out.count < 2 {
+            if out.allSatisfy({ simd_distance($0.position, c.position) > 1.2 }) { out.append(c) }
+        }
+        return out
     }
 
     private func updateMarkers() {
@@ -218,16 +252,20 @@ final class LightFinder {
             l.attenuationStartDistance = 0
             l.attenuationEndDistance = 0
             l.castsShadow = shadows
-            l.shadowMode = .deferred
-            l.shadowColor = UIColor(white: 0, alpha: i == 0 ? 0.55 : 0.3)
-            l.shadowRadius = 5
-            l.shadowSampleCount = 8
+            l.shadowMode = .forward
+            l.shadowColor = UIColor(white: 0, alpha: i == 0 ? 0.6 : 0.3)
+            l.shadowRadius = 3
+            l.shadowSampleCount = 16
             l.shadowMapSize = CGSize(width: 2048, height: 2048)
             l.zNear = 0.05
             l.zFar = 12
             let n = SCNNode()
             n.light = l
-            n.simdPosition = c.position
+            // Pull it a little into the room so it isn't buried in the wall / ceiling mesh.
+            var pos = c.position
+            let toRoom = roomCenter + SIMD3<Float>(0, 1.0, 0) - pos
+            if simd_length(toRoom) > 0.3 { pos += simd_normalize(toRoom) * 0.15 }
+            n.simdPosition = pos
             // Aim at the room: straight down for ceiling lights, across the room for windows/lamps.
             var target = roomCenter
             if c.position.y > roomCenter.y + 1.6 {

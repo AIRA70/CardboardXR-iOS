@@ -13,6 +13,8 @@ final class RepulsorDemo: DemoBase {
         var speed: Float
         var phase: Float = Float.random(in: 0...(2 * .pi))
         var hp: Int
+        var fall: Float = 0
+        var turn: Float = 0
         let wobble: Float = Float.random(in: 0.15...0.45)
         var stun: Float = 0
 
@@ -81,6 +83,9 @@ final class RepulsorDemo: DemoBase {
     private var cooldown: [Float] = [0, 0]
     private var palmGlow: [SCNNode] = []
     private var aim: [SIMD3<Float>] = [SIMD3<Float>(0, 0, -1), SIMD3<Float>(0, 0, -1)]
+    /// Seconds between shots from the same hand.
+    private let shotDelay: Float = 3.0
+    private var tapCooldown: Float = 0
 
     private let palette: [UIColor] = [.systemPurple, .systemGreen, .systemIndigo, .systemTeal, .systemPink]
 
@@ -114,7 +119,7 @@ final class RepulsorDemo: DemoBase {
         } else {
             let title = gameOver ? "Game over: \(score) points" : "Repulsor"
             rows.append([.label("rep.title", title, size: 22, bold: true)])
-            rows.append([.label("rep.help", "Open your hand wide, palm out, to fire from your palm. Close it to stop. Invaders come from all around: turn around to find them.", size: 13, width: 460)])
+            rows.append([.label("rep.help", "Open your hand wide, palm out, to fire a repulsor blast from your palm. It needs 3 seconds to recharge between shots (watch the glow). Invaders climb out onto your floor, tables and furniture: turn around to find them.", size: 13, width: 460)])
             rows.append([.button("rep.start", gameOver ? "Play again" : "Start", symbol: "play.fill", selected: true, tint: .systemYellow) { [weak self] in self?.start() },
                          .label("rep.best", "Best \(best)", size: 14, width: 100)])
         }
@@ -181,6 +186,7 @@ final class RepulsorDemo: DemoBase {
     // MARK: Per frame
 
     override func update(dt: Float) {
+        tapCooldown = max(0, tapCooldown - dt)
         updateHands(dt: dt)
         guard playing else { return }
 
@@ -199,7 +205,6 @@ final class RepulsorDemo: DemoBase {
 
         // Invaders run at you across the floor.
         let player = core.headPosition
-        let floor = floorHeight
         var reached: [Enemy] = []
         for e in enemies {
             e.phase += dt * 14 * max(0.6, e.speed / 0.4)
@@ -211,11 +216,38 @@ final class RepulsorDemo: DemoBase {
             let side = SIMD2<Float>(-dir.y, dir.x) * sin(e.phase * 0.12) * e.wobble
             var step = (dir + side * 0.6)
             step /= max(simd_length(step), 1e-3)
+            if e.turn != 0 {
+                // Steering round something in the way.
+                let c = cos(e.turn), s = sin(e.turn)
+                step = SIMD2<Float>(step.x * c - step.y * s, step.x * s + step.y * c)
+            }
             let sp = e.stun > 0 ? e.speed * 0.25 : e.speed
             e.stun = max(0, e.stun - dt)
-            p.x += step.x * sp * dt
-            p.z += step.y * sp * dt
-            p.y += (floor - p.y) * min(1, dt * 8)
+            var next = p
+            next.x += step.x * sp * dt
+            next.z += step.y * sp * dt
+            // Walk on the scanned room: find the surface under the next step.
+            if let g = ground(at: next, from: p.y) {
+                if g > p.y + 0.12 {
+                    // A wall or something tall: turn and try another way.
+                    e.turn = e.turn == 0 ? (Bool.random() ? 1.0 : -1.0) : min(2.4, abs(e.turn) + 0.4) * (e.turn > 0 ? 1 : -1)
+                    next = p
+                } else {
+                    e.turn *= 0.97
+                    if abs(e.turn) < 0.05 { e.turn = 0 }
+                    if g < next.y - 0.01 {
+                        e.fall += 9.8 * dt                       // walked off an edge: fall
+                        next.y = max(g, next.y - e.fall * dt)
+                    } else {
+                        e.fall = 0
+                        next.y = g
+                    }
+                }
+            } else {
+                e.fall += 9.8 * dt
+                next.y = max(floorHeight, next.y - e.fall * dt)
+            }
+            p = next
             e.node.simdPosition = p
             e.node.simdOrientation = simd_quatf(angle: atan2(dir.x, dir.y), axis: SIMD3<Float>(0, 1, 0))
             let swing = sin(e.phase) * 0.7
@@ -229,31 +261,58 @@ final class RepulsorDemo: DemoBase {
         core.floorY ?? core.roomMesh.bounds?.min.y ?? (core.headPosition.y - 1.4)
     }
 
+    /// Height of the scanned room surface under `p` (searching from just above `fromY`).
+    private func ground(at p: SIMD3<Float>, from fromY: Float) -> Float? {
+        let top = SIMD3<Float>(p.x, fromY + 0.15, p.z)
+        let bottom = SIMD3<Float>(p.x, fromY - 2.5, p.z)
+        let hits = core.scene.physicsWorld.rayTestWithSegment(
+            from: SCNVector3(top), to: SCNVector3(bottom),
+            options: [.collisionBitMask: PhysicsMask.room, .searchMode: SCNPhysicsWorld.TestSearchMode.closest.rawValue])
+        guard let h = hits.first else { return nil }
+        return Float(h.worldCoordinates.y)
+    }
+
+    /// A random spot on an upward-facing surface of the scanned room (floor, tables, bed, sofa...).
+    private func surfaceSpawnPoint(player: SIMD3<Float>) -> SIMD3<Float>? {
+        guard core.roomMesh.count > 0, let b = core.roomMesh.bounds else { return nil }
+        let fwd = flatForward(core.headTransform.forward)
+        for _ in 0..<60 {
+            let x = Float.random(in: (b.min.x + 0.1)...max(b.min.x + 0.11, b.max.x - 0.1))
+            let z = Float.random(in: (b.min.z + 0.1)...max(b.min.z + 0.11, b.max.z - 0.1))
+            let flat = SIMD2<Float>(x - player.x, z - player.z)
+            let d = simd_length(flat)
+            guard d > 1.0, d < 5 else { continue }
+            if wave <= 1 && simd_dot(flat / d, SIMD2<Float>(fwd.x, fwd.z)) < 0.2 { continue }  // first wave: in front
+            // Every surface along a vertical line, keep the walkable ones below eye level.
+            let hits = core.scene.physicsWorld.rayTestWithSegment(
+                from: SCNVector3(x, b.max.y + 0.1, z), to: SCNVector3(x, b.min.y - 0.1, z),
+                options: [.collisionBitMask: PhysicsMask.room, .searchMode: SCNPhysicsWorld.TestSearchMode.all.rawValue])
+            let walkable = hits.filter {
+                abs(Float($0.worldNormal.y)) > 0.75 && Float($0.worldCoordinates.y) < player.y - 0.3
+            }
+            if let h = walkable.randomElement() {
+                return SIMD3<Float>(x, Float(h.worldCoordinates.y), z)
+            }
+        }
+        return nil
+    }
+
     private func spawn() {
         let player = core.headPosition
-        let fwd = flatForward(core.headTransform.forward)
-        let baseAngle = atan2(fwd.x, fwd.z)
-        let bounds = core.roomMesh.bounds
-        var pos = SIMD3<Float>(0, floorHeight, 0)
-        for attempt in 0..<20 {
-            // First wave comes from in front of you; later ones from anywhere in the room.
-            let spread: Float = wave <= 1 ? 1.4 : .pi
-            let a = baseAngle + Float.random(in: -spread...spread)
-            let r = Float.random(in: 1.8...4.0)
-            var x = player.x + sin(a) * r
-            var z = player.z + cos(a) * r
-            if let b = bounds, b.max.x - b.min.x > 1.2, b.max.z - b.min.z > 1.2 {
-                x = min(max(x, b.min.x + 0.2), b.max.x - 0.2)
-                z = min(max(z, b.min.z + 0.2), b.max.z - 0.2)
-            }
-            let d = simd_length(SIMD2<Float>(x - player.x, z - player.z))
-            pos = SIMD3<Float>(x, floorHeight, z)
-            if d > 1.1 || attempt == 19 { break }
+        var pos: SIMD3<Float>
+        if let s = surfaceSpawnPoint(player: player) {
+            pos = s
+        } else {
+            // No scan: a ring on the floor around you.
+            let fwd = flatForward(core.headTransform.forward)
+            let a = atan2(fwd.x, fwd.z) + Float.random(in: (wave <= 1 ? -1.2 : -Float.pi)...(wave <= 1 ? 1.2 : Float.pi))
+            let r = Float.random(in: 1.8...3.5)
+            pos = SIMD3<Float>(player.x + sin(a) * r, floorHeight, player.z + cos(a) * r)
         }
         let big = wave >= 3 && Float.random(in: 0...1) < 0.2
         let e = Enemy(color: palette.randomElement()!, big: big)
         e.speed = min(1.0, 0.3 + Float(wave) * 0.05) * Float.random(in: 0.85...1.2) * (big ? 0.7 : 1)
-        e.node.simdPosition = pos + SIMD3<Float>(0, 0.4, 0)   // drops in
+        e.node.simdPosition = pos
         e.node.simdScale = SIMD3<Float>(repeating: 0.01)
         e.node.runAction(.scale(to: 1, duration: 0.35))
         root.addChildNode(e.node)
@@ -301,10 +360,12 @@ final class RepulsorDemo: DemoBase {
             let g = palmGlow[i]
             g.isHidden = false
             g.simdPosition = h.palm + aim[i] * 0.03
-            g.simdScale = SIMD3<Float>(repeating: 0.4 + 0.6 * charge[i])
+            // Glow grows back as the repulsor recharges.
+            let ready = 1 - cooldown[i] / shotDelay
+            g.simdScale = SIMD3<Float>(repeating: max(0.15, (0.3 + 0.7 * charge[i]) * ready))
 
             if charge[i] >= 1 && cooldown[i] <= 0 && (playing || core.currentDemo == .blaster) {
-                cooldown[i] = 0.2
+                cooldown[i] = shotDelay
                 fire(from: h.palm + aim[i] * 0.04, direction: aim[i])
             }
         }
@@ -312,6 +373,8 @@ final class RepulsorDemo: DemoBase {
 
     /// AR mode: tap the screen to fire from the phone (handy for a quick test).
     override func trigger(origin: SIMD3<Float>, direction: SIMD3<Float>) {
+        guard tapCooldown <= 0 else { return }
+        tapCooldown = shotDelay
         fire(from: origin + direction * 0.1, direction: direction)
     }
 
@@ -331,7 +394,7 @@ final class RepulsorDemo: DemoBase {
             let along = simd_dot(to, dir)
             guard along > 0, along < wallDist + 0.15 else { continue }
             let miss = simd_length(to - dir * along)
-            if miss < e.hitRadius + along * 0.025 {
+            if miss < e.hitRadius + along * 0.04 {
                 if target == nil || along < target!.1 { target = (e, along) }
             }
         }

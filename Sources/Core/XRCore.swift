@@ -144,7 +144,7 @@ final class XRCore: ObservableObject {
         sun.type = .directional
         sun.intensity = 900
         sun.castsShadow = false
-        sun.shadowMode = .deferred
+        sun.shadowMode = .forward
         sun.shadowColor = UIColor(white: 0, alpha: 0.45)
         sun.shadowRadius = 6
         sun.shadowSampleCount = 8
@@ -784,8 +784,7 @@ final class XRCore: ObservableObject {
         rows.append(tabRow)
         switch settingsTab {
         case 0:
-            rows.append([toggle("set.handocc", "Depth masking", "hand.raised.slash", s.handOcclusion) { $0.handOcclusion.toggle() },
-                         toggle("set.safety", "Safety view", "exclamationmark.shield", s.safetyPassthrough) { $0.safetyPassthrough.toggle() }])
+            rows.append([toggle("set.safety", "Safety view", "exclamationmark.shield", s.safetyPassthrough) { $0.safetyPassthrough.toggle() }])
             rows.append([toggle("set.shadows", "Real shadows", "shadow", s.realShadows) { $0.realShadows.toggle() },
                          toggle("set.mesh", "Room mesh", "square.grid.3x3", s.showMesh) { $0.showMesh.toggle() },
                          toggle("set.joints", "Hand skeleton", "hand.raised", s.showJoints) { $0.showJoints.toggle() }])

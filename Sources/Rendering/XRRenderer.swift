@@ -309,7 +309,8 @@ final class XRRenderer: NSObject, MTKViewDelegate {
                 tanAndImage: SIMD4(layout.eyeTan.x, layout.eyeTan.y, imgSize.x, imgSize.y),
                 intrinsics: intr,
                 params: SIMD4(1 / zoom, core.effectivePassthrough, calib.x, calib.y),
-                flags: SIMD4((s.handOcclusion && demo.environmentOcclusion) ? 1 : 0, 0, 1, hasDepth ? 1 : 0),
+                // No masking and no hand layer: 3D content always draws over the camera image.
+                flags: SIMD4(0, 0, 0, hasDepth ? 1 : 0),
                 extra: SIMD4(0.015, layout.stereo ? (i == 0 ? -s.ipd / 2 : s.ipd / 2) : 0, core.roomDepth, core.handDepth),
                 rot0: SIMD4(warp.columns.0, layout.stereo ? s.eyeDepth : 0),
                 rot1: SIMD4(warp.columns.1, 0),

@@ -47,7 +47,7 @@ enum DemoID: String, CaseIterable, Identifiable, Codable {
         case .video:
             return "Watch 360 and VR180 videos, 2D or 3D, all around you. Tap the video for the controls. Plays videos copied to the phone or linked from Google Drive."
         case .blaster:
-            return "Tiny invaders pour out across your room and run at you. Hold your hand out, open it wide with your palm facing them, and a repulsor beam fires from your palm. Close your hand to stop. Don't let them reach you."
+            return "Tiny invaders climb out onto your floor, tables and furniture and run at you. Hold your hand out and open it wide, palm facing them: a repulsor blast fires from your palm, then needs 3 seconds to recharge. Don't let them reach you."
         }
     }
 
