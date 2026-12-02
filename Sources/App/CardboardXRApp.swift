@@ -1,4 +1,5 @@
 import SwiftUI
+import Translation
 import UIKit
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
@@ -52,8 +53,24 @@ struct RootView: View {
                         .onEnded { value in core.touchEnded(value.location) }
                 )
             HUDRoot()
+            TranslationHost(translator: core.reader.translator)
         }
         .ignoresSafeArea()
         .onAppear { core.start() }
+    }
+}
+
+
+/// Invisible view that gives the translator an on-device translation session whenever it asks.
+struct TranslationHost: View {
+    @ObservedObject var translator: Translator
+
+    var body: some View {
+        Color.clear
+            .frame(width: 1, height: 1)
+            .allowsHitTesting(false)
+            .translationTask(translator.configuration) { session in
+                await translator.run(session)
+            }
     }
 }

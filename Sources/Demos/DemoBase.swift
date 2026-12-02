@@ -69,6 +69,7 @@ final class Synth {
         buffers["whoosh"] = tone([300], duration: 0.7, decay: 4, noise: 0.8, sweep: 1.5)
         buffers["pop"] = tone([660], duration: 0.08, decay: 40)
         buffers["start"] = tone([523, 659, 784], duration: 0.5, decay: 6)
+        buffers["alarm"] = tone([880, 1318], duration: 0.4, decay: 5)
         try? engine.start()
     }
 

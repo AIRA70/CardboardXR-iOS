@@ -337,23 +337,55 @@ final class WorldPanel {
 // MARK: - Controller
 
 /// Owns the floating panel: placement, gaze / hand / poke / tap selection, dwell and the VR reticle.
+/// A floating panel in the room: the main menu, or a widget such as a timer.
+final class FloatingWindow {
+    let id: String
+    let panel = WorldPanel()
+    var rows: () -> [UIRow]
+    /// Called every frame (timers count down here).
+    var onTick: ((TimeInterval) -> Void)?
+    /// Keeps the widget behind this window alive while it is open.
+    var owner: AnyObject?
+    fileprivate var lastRows: TimeInterval = 0
+
+    init(id: String, rows: @escaping () -> [UIRow]) {
+        self.id = id
+        self.rows = rows
+    }
+}
+
+/// Owns every floating window: placement, moving them (pinch or drag their glass), gaze / finger /
+/// poke / tap selection, dwell, and the VR reticle.
 final class WorldUIController {
     private unowned let core: XRCore
-    let panel = WorldPanel()
+    let main: FloatingWindow
+    var panel: WorldPanel { main.panel }
+    private(set) var windows: [FloatingWindow] = []
     let root = SCNNode()
     private let reticle = SCNNode()
     private let cursor = SCNNode()
     private(set) var hoveredID: String?
+    private var hoveredWindow: FloatingWindow?
     private var dwellStart: TimeInterval = 0
     private var dwellFired = false
     private var pokeArmed = [true, true]
-    private var lastRows: TimeInterval = 0
     private var placed = false
-    var hidden = false { didSet { panel.node.isHidden = hidden } }
+
+    private enum Drag {
+        case gaze(distance: Float)                    // VR: the window rides on your gaze
+        case hand(index: Int, offset: SIMD3<Float>)   // AR: follows your pinch
+        case touch(distance: Float, offset: SIMD3<Float>)
+    }
+    private var drag: (FloatingWindow, Drag)?
+    private var touchWindow: FloatingWindow?
+
+    var hidden = false { didSet { main.panel.node.isHidden = hidden } }
 
     init(core: XRCore) {
         self.core = core
-        root.addChildNode(panel.node)
+        main = FloatingWindow(id: "main", rows: { [unowned core] in core.panelRows() })
+        windows = [main]
+        root.addChildNode(main.panel.node)
 
         let ring = SCNTorus(ringRadius: 0.006, pipeRadius: 0.0012)
         ring.firstMaterial = Mat.unlit(.white)
@@ -374,7 +406,37 @@ final class WorldUIController {
         cursor.castsShadow = false
     }
 
-    /// Put the panel in front of you (yaw only), at a fixed spot in the room.
+    // MARK: Windows
+
+    /// Adds a window floating in front of you, a little to the side of the menu.
+    func open(_ w: FloatingWindow) {
+        windows.append(w)
+        root.addChildNode(w.panel.node)
+        w.panel.metresPerPoint = main.panel.metresPerPoint
+        w.panel.update(rows: w.rows())
+        let head = core.headTransform
+        let f = flatForward(head.forward)
+        let right = simd_normalize(simd_cross(f, SIMD3<Float>(0, 1, 0)))
+        let n = Float(windows.count - 2)
+        let side: Float = n.truncatingRemainder(dividingBy: 2) == 0 ? 1 : -1
+        let pos = head.translation + f * 0.6 + right * side * (0.28 + 0.06 * n) + SIMD3<Float>(0, 0.02 * n, 0)
+        w.panel.node.simdPosition = pos
+        face(w)
+    }
+
+    func close(_ w: FloatingWindow) {
+        guard w !== main else { hidden = true; return }
+        if drag?.0 === w { drag = nil }
+        w.panel.node.removeFromParentNode()
+        windows.removeAll { $0 === w }
+        w.owner = nil
+    }
+
+    private func face(_ w: FloatingWindow) {
+        w.panel.node.simdLook(at: core.headPosition, up: SIMD3<Float>(0, 1, 0), localFront: SIMD3<Float>(0, 0, 1))
+    }
+
+    /// Put the menu in front of you (yaw only), at a fixed spot in the room.
     func place() {
         let head = core.headTransform
         let f = flatForward(head.forward)
@@ -383,39 +445,58 @@ final class WorldUIController {
         let distance: Float = lowered ? 0.55 : 0.7
         let drop: Float = lowered ? demo.panelDrop : 0.1
         let pos = head.translation + f * distance + SIMD3<Float>(0, -drop, 0)
-        panel.node.simdPosition = pos
-        panel.node.simdLook(at: head.translation, up: SIMD3<Float>(0, 1, 0), localFront: SIMD3<Float>(0, 0, 1))
+        main.panel.node.simdPosition = pos
+        face(main)
         placed = true
         hidden = false
     }
 
     func summon() {
-        let d = simd_distance(panel.node.simdWorldPosition, core.headPosition)
-        let toPanel = simd_normalize(panel.node.simdWorldPosition - core.headPosition)
+        let d = simd_distance(main.panel.node.simdWorldPosition, core.headPosition)
+        let toPanel = simd_normalize(main.panel.node.simdWorldPosition - core.headPosition)
         let facing = simd_dot(toPanel, simd_normalize(core.headTransform.forward)) > 0.6
-        // Only ever brings the panel back (it used to toggle it off, which looked like it vanished at random).
+        // Only ever brings the menu back (it used to toggle it off, which looked like it vanished at random).
         if hidden || d > 1.5 || !facing { place() }
     }
 
-    /// Called every frame.
+    /// Nearest window hit by a ray.
+    private func hit(_ o: SIMD3<Float>, _ d: SIMD3<Float>) -> (FloatingWindow, SIMD2<Float>, Float)? {
+        var best: (FloatingWindow, SIMD2<Float>, Float)?
+        for w in windows where !w.panel.node.isHidden {
+            if let (p, t) = w.panel.intersect(origin: o, direction: d), t > 0, best == nil || t < best!.2 {
+                best = (w, p, t)
+            }
+        }
+        return best
+    }
+
+    // MARK: Per frame
+
     func tick(now: TimeInterval) {
         if !placed, case .normal = core.trackingState { place() }
 
-        // Content refresh (cheap: only rebuilds geometry when the layout signature changes).
-        if now - lastRows > 0.15 {
-            lastRows = now
-            panel.metresPerPoint = 0.0007 * max(0.6, min(1.6, core.settings.hudScale))
-            panel.update(rows: core.panelRows())
+        let mpp = 0.0007 * max(0.6, min(1.6, core.settings.hudScale))
+        for w in windows {
+            w.onTick?(now)
+            if now - w.lastRows > 0.15 {
+                w.lastRows = now
+                w.panel.metresPerPoint = mpp
+                w.panel.update(rows: w.rows())
+            }
         }
+
+        updateDrag()
 
         let vr = core.settings.mode == .cardboard
         var hover: String?
+        var hoverWin: FloatingWindow?
         var hitPoint: SIMD3<Float>?
 
         if vr {
             let (o, d) = core.gazeRay
-            if let (p, t) = panel.intersect(origin: o, direction: d) {
-                hover = panel.item(at: p)?.id
+            if let (w, p, t) = hit(o, d) {
+                hover = w.panel.item(at: p)?.id
+                hoverWin = w
                 hitPoint = o + d * t
             }
             reticle.isHidden = false
@@ -429,46 +510,74 @@ final class WorldUIController {
             cursor.isHidden = true
             if let i = core.hands.primaryIndex {
                 let (o, d) = fingerRay(core.hands.hands[i])
-                if let (p, t) = panel.intersect(origin: o, direction: d) {
-                    hover = panel.item(at: p)?.id
+                if let (w, p, t) = hit(o, d) {
+                    hover = w.panel.item(at: p)?.id
+                    hoverWin = w
                     hitPoint = o + d * t
                     cursor.isHidden = false
                     cursor.simdPosition = hitPoint! - d * 0.004
                 }
             }
         }
+        if drag != nil { hover = nil }
 
         // Dwell (VR gaze only)
-        if hover != hoveredID {
+        if hover != hoveredID || hoverWin !== hoveredWindow {
             hoveredID = hover
+            hoveredWindow = hoverWin
             dwellStart = now
             dwellFired = false
         }
         var dwell: Float = 0
-        if let id = hover, vr, core.settings.dwellSelect, !dwellFired {
+        if let id = hover, let w = hoverWin, vr, core.settings.dwellSelect, !dwellFired {
             dwell = Float(min(1, (now - dwellStart) / 1.3))
             if dwell >= 1 {
                 dwellFired = true
                 dwell = 0
-                fire(id)
+                fire(id, in: w)
             }
         }
-        panel.setHover(hover, dwell: dwell)
+        for w in windows { w.panel.setHover(w === hoverWin ? hover : nil, dwell: w === hoverWin ? dwell : 0) }
 
         // Poke: touch a button with your index fingertip.
         for h in core.hands.hands {
-            guard h.visible, !panel.node.isHidden else { pokeArmed[h.index] = true; continue }
-            let lp = panel.localPoint(h.joint(.indexTip))
-            let p2 = SIMD2<Float>(lp.x, lp.y)
-            if abs(lp.z) < 0.018, let item = panel.item(at: p2) {
+            guard h.visible else { pokeArmed[h.index] = true; continue }
+            var touching: (FloatingWindow, UIItem)?
+            var near = false
+            for w in windows where !w.panel.node.isHidden {
+                let lp = w.panel.localPoint(h.joint(.indexTip))
+                let p2 = SIMD2<Float>(lp.x, lp.y)
+                if abs(lp.z) < 0.018, let item = w.panel.item(at: p2) { touching = (w, item) }
+                if abs(lp.z) <= 0.035 && w.panel.contains(p2) { near = true }
+            }
+            if let (w, item) = touching {
                 if pokeArmed[h.index] {
                     pokeArmed[h.index] = false
-                    fire(item.id)
+                    fire(item.id, in: w)
                 }
-            } else if abs(lp.z) > 0.035 || !panel.contains(p2) {
+            } else if !near {
                 pokeArmed[h.index] = true
             }
         }
+    }
+
+    private func updateDrag() {
+        guard let (w, d) = drag else { return }
+        let node = w.panel.node
+        switch d {
+        case .gaze(let distance):
+            let (o, dir) = core.gazeRay
+            let target = o + dir * distance
+            node.simdPosition += (target - node.simdPosition) * 0.35
+        case .hand(let i, let offset):
+            let h = core.hands.hands[i]
+            guard h.visible else { drag = nil; return }
+            let target = h.pinchPoint + offset
+            node.simdPosition += (target - node.simdPosition) * 0.4
+        case .touch:
+            break
+        }
+        face(w)
     }
 
     /// Ray from the camera through your fingertip: what the fingertip visually points at.
@@ -478,32 +587,70 @@ final class WorldUIController {
         return (o, simd_normalize(tip - o))
     }
 
-    func fire(_ id: String) {
+    func fire(_ id: String, in w: FloatingWindow? = nil) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         Synth.shared.play("pop", volume: 0.35)
-        panel.fire(id)
-        lastRows = 0 // refresh right away
+        (w ?? main).panel.fire(id)
+        (w ?? main).lastRows = 0 // refresh right away
     }
 
-    /// Pinch: in VR it selects what you're gazing at; in phone AR what your finger points at.
+    // MARK: Gestures
+
+    /// Pinch on a button selects it; pinch on a window's glass (not a button) picks the window up
+    /// so you can move it. VR: what you're gazing at. Phone AR: what your finger points at.
     func handlePinchBegan(_ hand: TrackedHand) -> Bool {
-        if core.settings.mode == .cardboard {
-            if let id = hoveredID { fire(id); return true }
-            return false
+        let vr = core.settings.mode == .cardboard
+        let (o, d) = vr ? core.gazeRay : fingerRay(hand)
+        guard let (w, p, t) = hit(o, d) else { return false }
+        if let item = w.panel.item(at: p) {
+            fire(item.id, in: w)
+            return true
         }
-        let (o, d) = fingerRay(hand)
-        if let (p, _) = panel.intersect(origin: o, direction: d) {
-            if let item = panel.item(at: p) { fire(item.id) }
-            return true // pinching on the panel never paints / places behind it
+        if vr {
+            drag = (w, .gaze(distance: t * simd_length(d)))
+        } else {
+            drag = (w, .hand(index: hand.index, offset: w.panel.node.simdPosition - hand.pinchPoint))
         }
-        return false
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        return true
     }
 
-    /// Screen tap (phone AR) or viewer button (VR).
+    func handlePinchEnded(_ hand: TrackedHand) {
+        guard let (_, d) = drag else { return }
+        switch d {
+        case .gaze: drag = nil
+        case .hand(let i, _): if i == hand.index { drag = nil }
+        case .touch: break
+        }
+    }
+
+    // Touch (phone AR): tap buttons; drag a window's glass to move it.
+    func touchBegan(origin: SIMD3<Float>, direction: SIMD3<Float>) -> Bool {
+        guard let (w, p, t) = hit(origin, direction) else { return false }
+        touchWindow = w
+        if w.panel.item(at: p) == nil {
+            drag = (w, .touch(distance: t, offset: w.panel.node.simdPosition - (origin + direction * t)))
+        }
+        return true
+    }
+
+    func touchMoved(origin: SIMD3<Float>, direction: SIMD3<Float>) {
+        guard let (w, d) = drag, case .touch(let distance, let offset) = d else { return }
+        w.panel.node.simdPosition = origin + direction * distance + offset
+        face(w)
+    }
+
+    func touchEnded(origin: SIMD3<Float>, direction: SIMD3<Float>, isTap: Bool) {
+        if let (_, d) = drag, case .touch = d { drag = nil; touchWindow = nil; return }
+        if isTap, let (w, p, _) = hit(origin, direction), let item = w.panel.item(at: p) { fire(item.id, in: w) }
+        touchWindow = nil
+    }
+
+    /// Viewer button (VR) on whatever you're looking at.
     func handleTap(origin: SIMD3<Float>, direction: SIMD3<Float>) -> Bool {
-        if core.settings.mode == .cardboard, let id = hoveredID { fire(id); return true }
-        if let (p, _) = panel.intersect(origin: origin, direction: direction) {
-            if let item = panel.item(at: p) { fire(item.id) }
+        if core.settings.mode == .cardboard, let id = hoveredID { fire(id, in: hoveredWindow); return true }
+        if let (w, p, _) = hit(origin, direction) {
+            if let item = w.panel.item(at: p) { fire(item.id, in: w) }
             return true
         }
         return false

@@ -54,6 +54,7 @@ final class XRCore: ObservableObject {
     let handVisuals = HandVisuals()
     let hands = HandTracker()
     let lights = LightFinder()
+    let reader = SceneReader()
     private let gyro = GyroHistory()
     private var smoother = PoseSmoother()
 
@@ -122,6 +123,7 @@ final class XRCore: ObservableObject {
         scene.physicsWorld.contactDelegate = physicsHand
         scene.rootNode.addChildNode(handVisuals.root)
         scene.rootNode.addChildNode(lights.markers)
+        scene.rootNode.addChildNode(reader.overlay)
         scene.rootNode.addChildNode(lights.lightsRoot)
         scene.rootNode.addChildNode(headNode)
         for n in [eyeL, eyeR, eyeMono] {
@@ -322,6 +324,8 @@ final class XRCore: ObservableObject {
         // Room understanding
         if frameIndex % 12 == 0 { updateAnchors(frame) }
         if roomState == .scanning { lights.observe(frame: frame, floorY: floorY) }
+        reader.submit(frame: frame, cameraTransform: frame.camera.transform)
+        reader.tick(now: frame.timestamp, head: headTransform)
         updateLighting(frame)
         if frameIndex % 3 == 0 { updateSafety(frame) }
         updateMeshAppearance()
@@ -439,6 +443,7 @@ final class XRCore: ObservableObject {
             case .pinchMoved:
                 if !uiPinch[e.hand] { activeDemo.pinchMoved(hand) }
             case .pinchEnded:
+                ui.handlePinchEnded(hand)
                 if !uiPinch[e.hand] { activeDemo.pinchEnded(hand) }
                 uiPinch[e.hand] = false
             case .palmSummon:
@@ -457,15 +462,16 @@ final class XRCore: ObservableObject {
             touchOnPanel = false
             if settings.mode == .handheld {
                 let r = screenRay(p)
-                touchOnPanel = ui.panel.intersect(origin: r.0, direction: r.1) != nil
+                touchOnPanel = ui.touchBegan(origin: r.0, direction: r.1)
                 if !touchOnPanel { activeDemo.touchBegan(origin: r.0, direction: r.1) }
             }
             return
         }
         touchTravelled = max(touchTravelled, hypot(p.x - touchStart.x, p.y - touchStart.y))
-        if settings.mode == .handheld && !touchOnPanel {
+        if settings.mode == .handheld {
             let r = screenRay(p)
-            activeDemo.touchMoved(origin: r.0, direction: r.1)
+            if touchOnPanel { ui.touchMoved(origin: r.0, direction: r.1) }
+            else { activeDemo.touchMoved(origin: r.0, direction: r.1) }
         }
     }
 
@@ -476,7 +482,7 @@ final class XRCore: ObservableObject {
         if settings.mode == .handheld {
             let r = screenRay(p)
             if touchOnPanel {
-                if isTap { _ = ui.handleTap(origin: r.0, direction: r.1) }
+                ui.touchEnded(origin: r.0, direction: r.1, isTap: isTap)
             } else {
                 activeDemo.touchEnded(origin: r.0, direction: r.1)
                 if isTap { activeDemo.trigger(origin: r.0, direction: r.1) }
@@ -738,6 +744,12 @@ final class XRCore: ObservableObject {
 
     // MARK: Floating panel content
 
+    /// A new floating countdown timer in front of you.
+    func addTimer() {
+        let t = TimerWidget(ui: ui)
+        ui.open(t.window)
+    }
+
     func panelRows() -> [UIRow] {
         var rows: [UIRow] = []
         if settings.mode == .cardboard {
@@ -745,6 +757,7 @@ final class XRCore: ObservableObject {
             if currentDemo != .lobby { nav.append(.button("nav.home", symbol: "chevron.left") { [weak self] in self?.open(.lobby) }) }
             nav.append(.label("nav.title", currentDemo.title, size: 17, bold: true))
             nav.append(.button("nav.recenter", symbol: "scope") { [weak self] in self?.recenter() })
+            nav.append(.button("nav.timer", symbol: "timer") { [weak self] in self?.addTimer() })
             nav.append(.button("nav.mode", "Phone AR", symbol: "iphone") { [weak self] in self?.toggleMode() })
             nav.append(.button("nav.settings", symbol: "gearshape.fill", selected: showSettings) { [weak self] in self?.showSettings.toggle() })
             nav.append(.button("nav.hide", symbol: "eye.slash") { [weak self] in self?.ui.hidden = true })
@@ -784,7 +797,15 @@ final class XRCore: ObservableObject {
         rows.append(tabRow)
         switch settingsTab {
         case 0:
-            rows.append([toggle("set.safety", "Safety view", "exclamationmark.shield", s.safetyPassthrough) { $0.safetyPassthrough.toggle() }])
+            rows.append([toggle("set.safety", "Safety view", "exclamationmark.shield", s.safetyPassthrough) { $0.safetyPassthrough.toggle() },
+                         .button("set.clocks", "Read clocks", symbol: reader.readClocks ? "checkmark.circle.fill" : "clock", selected: reader.readClocks) { [weak self] in
+                             guard let self else { return }
+                             self.reader.readClocks.toggle()
+                         },
+                         .button("set.translate", "Translate text", symbol: reader.translateText ? "checkmark.circle.fill" : "globe", selected: reader.translateText) { [weak self] in
+                             guard let self else { return }
+                             self.reader.translateText.toggle()
+                         }])
             rows.append([toggle("set.shadows", "Real shadows", "shadow", s.realShadows) { $0.realShadows.toggle() },
                          toggle("set.mesh", "Room mesh", "square.grid.3x3", s.showMesh) { $0.showMesh.toggle() },
                          toggle("set.joints", "Hand skeleton", "hand.raised", s.showJoints) { $0.showJoints.toggle() }])
