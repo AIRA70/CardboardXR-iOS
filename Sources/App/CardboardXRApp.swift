@@ -54,6 +54,9 @@ struct RootView: View {
                 )
             HUDRoot()
             TranslationHost(translator: core.reader.translator)
+            if let entry = core.textEntry {
+                TextEntryBar(entry: entry)
+            }
         }
         .ignoresSafeArea()
         .onAppear { core.start() }
@@ -72,5 +75,47 @@ struct TranslationHost: View {
             .translationTask(translator.configuration) { session in
                 await translator.run(session)
             }
+    }
+}
+
+
+/// Keyboard bar at the top of the screen for typing into a floating browser.
+struct TextEntryBar: View {
+    @EnvironmentObject var core: XRCore
+    let entry: TextEntry
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack {
+            HStack(spacing: 10) {
+                Image(systemName: entry.isAddress ? "safari" : "keyboard")
+                    .foregroundStyle(.white.opacity(0.8))
+                TextField(entry.title, text: $text)
+                    .focused($focused)
+                    .textInputAutocapitalization(entry.isAddress ? .never : .sentences)
+                    .autocorrectionDisabled(entry.isAddress)
+                    .keyboardType(entry.isAddress ? .webSearch : .default)
+                    .submitLabel(entry.isAddress ? .go : .send)
+                    .foregroundStyle(.white)
+                    .onChange(of: text) { _, v in entry.onChange(v) }
+                    .onSubmit {
+                        entry.onSubmit(text)
+                        core.textEntry = nil
+                    }
+                Button("Done") { core.textEntry = nil }
+                    .fontWeight(.semibold)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .glassEffect(.regular, in: .capsule)
+            .padding(.horizontal, 80)
+            .padding(.top, 14)
+            Spacer()
+        }
+        .onAppear {
+            text = entry.text
+            focused = true
+        }
     }
 }

@@ -30,6 +30,8 @@ final class XRCore: ObservableObject {
     /// Starts by scanning the room; "OK" locks the scanned mesh in as the room's physics skeleton.
     @Published private(set) var roomState: RoomState = .scanning
     @Published var hint: String?
+    /// On-screen keyboard bar (web address / typing into a page).
+    @Published var textEntry: TextEntry?
     @Published private(set) var status = CoreStatus()
 
     let pointer = PointerModel()
@@ -441,7 +443,7 @@ final class XRCore: ObservableObject {
                     activeDemo.pinchBegan(hand)
                 }
             case .pinchMoved:
-                if !uiPinch[e.hand] { activeDemo.pinchMoved(hand) }
+                if uiPinch[e.hand] { ui.handlePinchMoved(hand) } else { activeDemo.pinchMoved(hand) }
             case .pinchEnded:
                 ui.handlePinchEnded(hand)
                 if !uiPinch[e.hand] { activeDemo.pinchEnded(hand) }
@@ -744,6 +746,13 @@ final class XRCore: ObservableObject {
 
     // MARK: Floating panel content
 
+    /// A new floating web browser in front of you.
+    func addBrowser(_ url: String = "https://www.google.com/") {
+        guard let u = URL(string: url) else { return }
+        let b = BrowserWindow(core: self, url: u)
+        ui.open(b.window)
+    }
+
     /// A new floating countdown timer in front of you.
     func addTimer() {
         let t = TimerWidget(ui: ui)
@@ -758,6 +767,7 @@ final class XRCore: ObservableObject {
             nav.append(.label("nav.title", currentDemo.title, size: 17, bold: true))
             nav.append(.button("nav.recenter", symbol: "scope") { [weak self] in self?.recenter() })
             nav.append(.button("nav.timer", symbol: "timer") { [weak self] in self?.addTimer() })
+            nav.append(.button("nav.web", symbol: "safari") { [weak self] in self?.addBrowser() })
             nav.append(.button("nav.mode", "Phone AR", symbol: "iphone") { [weak self] in self?.toggleMode() })
             nav.append(.button("nav.settings", symbol: "gearshape.fill", selected: showSettings) { [weak self] in self?.showSettings.toggle() })
             nav.append(.button("nav.hide", symbol: "eye.slash") { [weak self] in self?.ui.hidden = true })

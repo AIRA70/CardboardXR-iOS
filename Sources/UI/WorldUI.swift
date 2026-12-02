@@ -346,7 +346,17 @@ final class FloatingWindow {
     var onTick: ((TimeInterval) -> Void)?
     /// Keeps the widget behind this window alive while it is open.
     var owner: AnyObject?
+    /// Optional page under the toolbar (a browser).
+    var surface: WindowSurface? {
+        didSet {
+            oldValue?.node.removeFromParentNode()
+            if let surface { panel.node.addChildNode(surface.node) }
+        }
+    }
+    var onClose: (() -> Void)?
     fileprivate var lastRows: TimeInterval = 0
+
+    func markDirty() { lastRows = 0 }
 
     init(id: String, rows: @escaping () -> [UIRow]) {
         self.id = id
@@ -378,6 +388,18 @@ final class WorldUIController {
     }
     private var drag: (FloatingWindow, Drag)?
     private var touchWindow: FloatingWindow?
+
+    /// A pinch / touch / gaze-pinch on a page: moving scrolls it, letting go without moving taps.
+    private enum GestureSource { case hand(Int), gaze, touch }
+    private struct SurfaceGesture {
+        let window: FloatingWindow
+        let source: GestureSource
+        let start: SIMD2<Float>
+        var last: SIMD2<Float>
+        var travelled: Float
+    }
+    private var surfaceGesture: SurfaceGesture?
+    private var pokeSurfaceArmed = [true, true]
 
     var hidden = false { didSet { main.panel.node.isHidden = hidden } }
 
@@ -419,7 +441,14 @@ final class WorldUIController {
         let right = simd_normalize(simd_cross(f, SIMD3<Float>(0, 1, 0)))
         let n = Float(windows.count - 2)
         let side: Float = n.truncatingRemainder(dividingBy: 2) == 0 ? 1 : -1
-        let pos = head.translation + f * 0.6 + right * side * (0.28 + 0.06 * n) + SIMD3<Float>(0, 0.02 * n, 0)
+        var pos = head.translation + f * 0.6 + right * side * (0.28 + 0.06 * n) + SIMD3<Float>(0, 0.02 * n, 0)
+        if let s = w.surface {
+            // Browsers are big: further away, toolbar above eye level so the page is centred.
+            let wide = s.size.x + 0.05
+            let slot = Float(windows.filter { $0.surface != nil }.count - 1)
+            let offset = (slot == 0 ? 0 : (slot.truncatingRemainder(dividingBy: 2) == 1 ? 1 : -1) * ceil(slot / 2) * wide)
+            pos = head.translation + f * 0.85 + right * offset + SIMD3<Float>(0, s.size.y / 2 - 0.02, 0)
+        }
         w.panel.node.simdPosition = pos
         face(w)
     }
@@ -429,6 +458,9 @@ final class WorldUIController {
         if drag?.0 === w { drag = nil }
         w.panel.node.removeFromParentNode()
         windows.removeAll { $0 === w }
+        if let g = surfaceGesture, g.window === w { surfaceGesture = nil }
+        w.onClose?()
+        w.surface = nil
         w.owner = nil
     }
 
@@ -470,6 +502,51 @@ final class WorldUIController {
         return best
     }
 
+    /// Where a ray meets a window's page (uv 0...1 from top-left), even just outside it when `clamp`.
+    private func surfaceUV(_ w: FloatingWindow, _ o: SIMD3<Float>, _ d: SIMD3<Float>, clamp: Bool = false) -> (SIMD2<Float>, Float)? {
+        guard let s = w.surface, !w.panel.node.isHidden else { return nil }
+        let lo = s.node.simdConvertPosition(o, from: nil)
+        let ld = s.node.simdConvertVector(d, from: nil)
+        guard abs(ld.z) > 1e-5 else { return nil }
+        let t = -lo.z / ld.z
+        guard t > 0 else { return nil }
+        let p = lo + ld * t
+        let uv = SIMD2<Float>(p.x / s.size.x + 0.5, 0.5 - p.y / s.size.y)
+        if !clamp && (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1) { return nil }
+        return (uv, t * simd_length(d))
+    }
+
+    private func surfaceHit(_ o: SIMD3<Float>, _ d: SIMD3<Float>) -> (FloatingWindow, SIMD2<Float>, Float)? {
+        var best: (FloatingWindow, SIMD2<Float>, Float)?
+        for w in windows {
+            if let (uv, t) = surfaceUV(w, o, d), best == nil || t < best!.2 { best = (w, uv, t) }
+        }
+        return best
+    }
+
+    /// True if a page is nearer along this ray than any toolbar / panel.
+    private func pageFirst(_ o: SIMD3<Float>, _ d: SIMD3<Float>) -> (FloatingWindow, SIMD2<Float>)? {
+        guard let s = surfaceHit(o, d) else { return nil }
+        if let p = hit(o, d), p.2 * simd_length(d) < s.2 - 0.002 { return nil }
+        return (s.0, s.1)
+    }
+
+    private func moveSurfaceGesture(_ o: SIMD3<Float>, _ d: SIMD3<Float>) {
+        guard var g = surfaceGesture, let (uv, _) = surfaceUV(g.window, o, d, clamp: true) else { return }
+        let delta = uv - g.last
+        g.travelled += simd_length(delta)
+        g.last = uv
+        surfaceGesture = g
+        // Drag the page like on a phone: content follows your finger.
+        if g.travelled > 0.015 { g.window.surface?.scroll(by: -delta) }
+    }
+
+    private func endSurfaceGesture() {
+        guard let g = surfaceGesture else { return }
+        surfaceGesture = nil
+        if g.travelled <= 0.015 { g.window.surface?.tap(at: g.start) }
+    }
+
     // MARK: Per frame
 
     func tick(now: TimeInterval) {
@@ -483,6 +560,16 @@ final class WorldUIController {
                 w.panel.metresPerPoint = mpp
                 w.panel.update(rows: w.rows())
             }
+            if let s = w.surface {
+                // The page hangs just under its toolbar.
+                s.node.simdPosition = SIMD3<Float>(0, -(Float(w.panel.size.height) / 2 + 0.008 + s.size.y / 2), 0)
+                s.tick(now: now)
+            }
+        }
+        // Gaze-pinch on a page scrolls as you move your head.
+        if let g = surfaceGesture, case .gaze = g.source {
+            let (o, d) = core.gazeRay
+            moveSurfaceGesture(o, d)
         }
 
         updateDrag()
@@ -499,6 +586,7 @@ final class WorldUIController {
                 hoverWin = w
                 hitPoint = o + d * t
             }
+            if hitPoint == nil, let (_, _, t) = surfaceHit(o, d) { hitPoint = o + d * t }
             reticle.isHidden = false
             let at = hitPoint ?? (o + d * 1.2)
             reticle.simdPosition = at - d * 0.004
@@ -516,6 +604,9 @@ final class WorldUIController {
                     hitPoint = o + d * t
                     cursor.isHidden = false
                     cursor.simdPosition = hitPoint! - d * 0.004
+                } else if let (_, _, t) = surfaceHit(o, d) {
+                    cursor.isHidden = false
+                    cursor.simdPosition = o + d * (t / simd_length(d)) - d * 0.004
                 }
             }
         }
@@ -557,6 +648,22 @@ final class WorldUIController {
                 }
             } else if !near {
                 pokeArmed[h.index] = true
+            }
+            // Poke a page with your fingertip to tap it.
+            var onPage: (FloatingWindow, SIMD2<Float>)?
+            for w in windows {
+                guard let s = w.surface, !w.panel.node.isHidden else { continue }
+                let lp = s.node.simdConvertPosition(h.joint(.indexTip), from: nil)
+                let uv = SIMD2<Float>(lp.x / s.size.x + 0.5, 0.5 - lp.y / s.size.y)
+                if abs(lp.z) < 0.015, uv.x >= 0, uv.x <= 1, uv.y >= 0, uv.y <= 1 { onPage = (w, uv) }
+            }
+            if let (w, uv) = onPage {
+                if pokeSurfaceArmed[h.index] {
+                    pokeSurfaceArmed[h.index] = false
+                    w.surface?.tap(at: uv)
+                }
+            } else {
+                pokeSurfaceArmed[h.index] = true
             }
         }
     }
@@ -601,6 +708,10 @@ final class WorldUIController {
     func handlePinchBegan(_ hand: TrackedHand) -> Bool {
         let vr = core.settings.mode == .cardboard
         let (o, d) = vr ? core.gazeRay : fingerRay(hand)
+        if let (w, uv) = pageFirst(o, d) {
+            surfaceGesture = SurfaceGesture(window: w, source: vr ? .gaze : .hand(hand.index), start: uv, last: uv, travelled: 0)
+            return true
+        }
         guard let (w, p, t) = hit(o, d) else { return false }
         if let item = w.panel.item(at: p) {
             fire(item.id, in: w)
@@ -615,7 +726,20 @@ final class WorldUIController {
         return true
     }
 
+    func handlePinchMoved(_ hand: TrackedHand) {
+        guard let g = surfaceGesture, case .hand(let i) = g.source, i == hand.index else { return }
+        let (o, d) = fingerRay(hand)
+        moveSurfaceGesture(o, d)
+    }
+
     func handlePinchEnded(_ hand: TrackedHand) {
+        if let g = surfaceGesture {
+            switch g.source {
+            case .hand(let i) where i == hand.index: endSurfaceGesture()
+            case .gaze: endSurfaceGesture()
+            default: break
+            }
+        }
         guard let (_, d) = drag else { return }
         switch d {
         case .gaze: drag = nil
@@ -626,6 +750,10 @@ final class WorldUIController {
 
     // Touch (phone AR): tap buttons; drag a window's glass to move it.
     func touchBegan(origin: SIMD3<Float>, direction: SIMD3<Float>) -> Bool {
+        if let (w, uv) = pageFirst(origin, direction) {
+            surfaceGesture = SurfaceGesture(window: w, source: .touch, start: uv, last: uv, travelled: 0)
+            return true
+        }
         guard let (w, p, t) = hit(origin, direction) else { return false }
         touchWindow = w
         if w.panel.item(at: p) == nil {
@@ -635,12 +763,14 @@ final class WorldUIController {
     }
 
     func touchMoved(origin: SIMD3<Float>, direction: SIMD3<Float>) {
+        if let g = surfaceGesture, case .touch = g.source { moveSurfaceGesture(origin, direction); return }
         guard let (w, d) = drag, case .touch(let distance, let offset) = d else { return }
         w.panel.node.simdPosition = origin + direction * distance + offset
         face(w)
     }
 
     func touchEnded(origin: SIMD3<Float>, direction: SIMD3<Float>, isTap: Bool) {
+        if let g = surfaceGesture, case .touch = g.source { endSurfaceGesture(); return }
         if let (_, d) = drag, case .touch = d { drag = nil; touchWindow = nil; return }
         if isTap, let (w, p, _) = hit(origin, direction), let item = w.panel.item(at: p) { fire(item.id, in: w) }
         touchWindow = nil
@@ -649,6 +779,7 @@ final class WorldUIController {
     /// Viewer button (VR) on whatever you're looking at.
     func handleTap(origin: SIMD3<Float>, direction: SIMD3<Float>) -> Bool {
         if core.settings.mode == .cardboard, let id = hoveredID { fire(id, in: hoveredWindow); return true }
+        if let (w, uv) = pageFirst(origin, direction) { w.surface?.tap(at: uv); return true }
         if let (w, p, _) = hit(origin, direction) {
             if let item = w.panel.item(at: p) { fire(item.id, in: w) }
             return true
