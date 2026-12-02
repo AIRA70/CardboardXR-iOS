@@ -113,7 +113,7 @@ final class TimerWidget {
         }
         if ringing && now - lastRing > 0.9 {
             lastRing = now
-            Synth.shared.play("alarm", volume: 0.9)
+            Synth.shared.play("alarm", volume: 1.0, at: window.panel.node.simdWorldPosition)
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
         }
     }

@@ -328,6 +328,7 @@ final class XRCore: ObservableObject {
         if roomState == .scanning { lights.observe(frame: frame, floorY: floorY) }
         reader.submit(frame: frame, cameraTransform: frame.camera.transform)
         reader.tick(now: frame.timestamp, head: headTransform)
+        Synth.shared.setListener(headTransform)
         updateLighting(frame)
         if frameIndex % 3 == 0 { updateSafety(frame) }
         updateMeshAppearance()

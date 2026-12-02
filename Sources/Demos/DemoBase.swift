@@ -52,6 +52,10 @@ final class Synth {
     private var buffers: [String: AVAudioPCMBuffer] = [:]
     private let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
     private var next = 0
+    // 3D sound: these voices are placed in the room and heard binaurally (HRTF) from your head.
+    private let environment = AVAudioEnvironmentNode()
+    private var spatial: [AVAudioPlayerNode] = []
+    private var nextSpatial = 0
 
     private init() {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -61,6 +65,24 @@ final class Synth {
             engine.attach(p)
             engine.connect(p, to: engine.mainMixerNode, format: format)
             players.append(p)
+        }
+        engine.attach(environment)
+        engine.connect(environment, to: engine.mainMixerNode, format: nil)
+        environment.distanceAttenuationParameters.distanceAttenuationModel = .inverse
+        environment.distanceAttenuationParameters.referenceDistance = 0.6
+        environment.distanceAttenuationParameters.maximumDistance = 25
+        environment.distanceAttenuationParameters.rolloffFactor = 0.8
+        environment.reverbParameters.enable = true
+        environment.reverbParameters.loadFactoryReverbPreset(.mediumRoom)
+        environment.reverbParameters.level = -18
+        for _ in 0..<8 {
+            let p = AVAudioPlayerNode()
+            engine.attach(p)
+            engine.connect(p, to: environment, format: format)
+            p.renderingAlgorithm = .HRTFHQ
+            p.sourceMode = .pointSource
+            p.reverbBlend = 0.15
+            spatial.append(p)
         }
         buffers["perfect"] = tone([1046, 1568], duration: 0.22, decay: 14)
         buffers["good"] = tone([784, 1175], duration: 0.18, decay: 18)
@@ -95,6 +117,26 @@ final class Synth {
             data[i] = (s * (1 - noise) + n * noise) * env * 0.6
         }
         return buf
+    }
+
+    /// Plays a sound from a point in the room (world coordinates).
+    func play(_ name: String, volume: Float = 0.8, at position: SIMD3<Float>) {
+        guard let b = buffers[name] else { return }
+        if !engine.isRunning { try? engine.start() }
+        let p = spatial[nextSpatial]
+        nextSpatial = (nextSpatial + 1) % spatial.count
+        p.volume = volume
+        p.position = AVAudio3DPoint(x: position.x, y: position.y, z: position.z)
+        p.scheduleBuffer(b, at: nil, options: .interrupts, completionHandler: nil)
+        if !p.isPlaying { p.play() }
+    }
+
+    /// Your head, for 3D sound (call every frame).
+    func setListener(_ head: simd_float4x4) {
+        let t = head.columns.3, f = -head.columns.2, u = head.columns.1
+        environment.listenerPosition = AVAudio3DPoint(x: t.x, y: t.y, z: t.z)
+        environment.listenerVectorOrientation = AVAudio3DVectorOrientation(
+            forward: AVAudio3DVector(x: f.x, y: f.y, z: f.z), up: AVAudio3DVector(x: u.x, y: u.y, z: u.z))
     }
 
     func play(_ name: String, volume: Float = 0.8) {

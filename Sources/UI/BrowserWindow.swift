@@ -29,6 +29,12 @@ final class BrowserWindow: NSObject, WindowSurface, WKNavigationDelegate {
     private var lastScrollSend: TimeInterval = 0
     private var loadingProgress: Double = 0
     private static var count = 0
+    /// Live video picture (iOS leaves videos out of page snapshots, so frames come from the page itself).
+    private let videoNode = SCNNode()
+    private var videoFrameAt: TimeInterval = 0
+    private var lastAudioPos: TimeInterval = 0
+    private let decodeQueue = DispatchQueue(label: "cardboardxr.webvideo", qos: .userInitiated)
+    private var decoding = false
 
     var size: SIMD2<Float> {
         let k = 0.0008 * max(0.6, min(1.6, core.settings.hudScale))
@@ -42,17 +48,37 @@ final class BrowserWindow: NSObject, WindowSurface, WKNavigationDelegate {
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         cfg.websiteDataStore = .default()          // stay signed in between launches
+        let ucc = WKUserContentController()
+        ucc.addUserScript(WKUserScript(source: BrowserWindow.pageScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        let relay = MessageRelay()
+        ucc.add(relay, name: "xrVideo")
+        cfg.userContentController = ucc
         webView = WKWebView(frame: CGRect(origin: .zero, size: pagePoints), configuration: cfg)
         webView.customUserAgent = nil
         webView.isOpaque = true
         webView.backgroundColor = .white
         window = FloatingWindow(id: "web\(BrowserWindow.count)", rows: { [] })
         super.init()
+        relay.target = self
         webView.navigationDelegate = self
         window.rows = { [weak self] in self?.rows() ?? [] }
         window.surface = self
         window.owner = self
-        window.onClose = { [weak self] in self?.webView.removeFromSuperview() }
+        window.onClose = { [weak self] in
+            self?.webView.configuration.userContentController.removeScriptMessageHandler(forName: "xrVideo")
+            self?.webView.removeFromSuperview()
+        }
+
+        let vp = SCNPlane(width: 0.1, height: 0.1)
+        let vm = SCNMaterial()
+        vm.lightingModel = .constant
+        vm.isDoubleSided = true
+        vm.diffuse.contents = UIColor.black
+        vp.firstMaterial = vm
+        videoNode.geometry = vp
+        videoNode.castsShadow = false
+        videoNode.isHidden = true
+        node.addChildNode(videoNode)
 
         let plane = SCNPlane(width: CGFloat(size.x), height: CGFloat(size.y))
         plane.cornerRadius = CGFloat(size.x) * 0.03
@@ -211,6 +237,13 @@ final class BrowserWindow: NSObject, WindowSurface, WKNavigationDelegate {
 
     func tick(now: TimeInterval) {
         flushScroll(now: now)
+        if now - videoFrameAt > 1.0 { videoNode.isHidden = true }
+        // 3D audio: tell the page where this window is relative to your head (≈20×/s).
+        if now - lastAudioPos > 0.05 {
+            lastAudioPos = now
+            let p = core.headTransform.inverse * SIMD4<Float>(node.simdWorldPosition, 1)
+            webView.evaluateJavaScript(String(format: "window.__xrSetPos&&__xrSetPos(%.3f,%.3f,%.3f)", p.x, p.y, p.z), completionHandler: nil)
+        }
         if let plane = node.geometry as? SCNPlane, abs(Float(plane.width) - size.x) > 0.001 {
             plane.width = CGFloat(size.x)
             plane.height = CGFloat(size.y)
@@ -233,6 +266,102 @@ final class BrowserWindow: NSObject, WindowSurface, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { window.markDirty() }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { window.markDirty() }
+}
+
+// MARK: - Video frames and 3D audio from the page
+
+extension BrowserWindow {
+    fileprivate func received(_ body: Any) {
+        guard let m = body as? [String: Any] else { return }
+        if m["none"] != nil || m["tainted"] != nil { videoNode.isHidden = true; return }
+        guard let dataURL = m["img"] as? String, !decoding,
+              let x = (m["x"] as? NSNumber)?.floatValue, let y = (m["y"] as? NSNumber)?.floatValue,
+              let w = (m["w"] as? NSNumber)?.floatValue, let h = (m["h"] as? NSNumber)?.floatValue,
+              let vw = (m["vw"] as? NSNumber)?.floatValue, let vh = (m["vh"] as? NSNumber)?.floatValue,
+              w > 1, h > 1, vw > 0, vh > 0 else { return }
+        decoding = true
+        decodeQueue.async { [weak self] in
+            var img: UIImage?
+            if let comma = dataURL.firstIndex(of: ","), let data = Data(base64Encoded: String(dataURL[dataURL.index(after: comma)...])) {
+                img = UIImage(data: data)?.preparingForDisplay()
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.decoding = false
+                guard let img else { return }
+                self.showVideo(img, rect: (x, y, w, h), video: (vw, vh))
+            }
+        }
+    }
+
+    private func showVideo(_ img: UIImage, rect: (Float, Float, Float, Float), video: (Float, Float)) {
+        let pw = Float(pagePoints.width), ph = Float(pagePoints.height)
+        // The picture inside the <video> box (letterboxed, like object-fit: contain).
+        var (x, y, w, h) = rect
+        let ar = video.0 / video.1
+        if w / h > ar { let nw = h * ar; x += (w - nw) / 2; w = nw } else { let nh = w / ar; y += (h - nh) / 2; h = nh }
+        // Clip to the visible page.
+        let x0 = max(0, x), y0 = max(0, y), x1 = min(pw, x + w), y1 = min(ph, y + h)
+        guard x1 - x0 > 4, y1 - y0 > 4 else { videoNode.isHidden = true; return }
+        let k = size.x / pw
+        let plane = videoNode.geometry as! SCNPlane
+        plane.width = CGFloat((x1 - x0) * k)
+        plane.height = CGFloat((y1 - y0) * k)
+        videoNode.simdPosition = SIMD3<Float>(((x0 + x1) / 2 - pw / 2) * k, (ph / 2 - (y0 + y1) / 2) * k, 0.0015)
+        let m = plane.firstMaterial!
+        m.diffuse.contents = img
+        // Show only the visible part of the frame.
+        let su = (x1 - x0) / w, sv = (y1 - y0) / h
+        let ou = (x0 - x) / w, ov = (y0 - y) / h
+        m.diffuse.contentsTransform = SCNMatrix4Mult(SCNMatrix4MakeScale(su, sv, 1), SCNMatrix4MakeTranslation(ou, ov, 0))
+        m.diffuse.wrapS = .clamp
+        m.diffuse.wrapT = .clamp
+        videoNode.isHidden = false
+        videoFrameAt = CACurrentMediaTime()
+    }
+
+    /// Runs inside every page: sends the playing video's picture ~20×/s, and routes its sound
+    /// through an HRTF panner (binaural 3D audio) placed where this window floats.
+    static let pageScript = """
+    (function(){
+      if (window.__xrInit) return; window.__xrInit = true;
+      var pos=[0,0,-1], AC=window.AudioContext||window.webkitAudioContext, ctx=null, panners=[], hooked=new WeakSet();
+      function sameOrigin(v){var s=v.currentSrc||v.src||'';return s.indexOf('blob:')===0||s.indexOf(location.origin)===0;}
+      function apply(){panners.forEach(function(p){if(p.positionX){p.positionX.value=pos[0];p.positionY.value=pos[1];p.positionZ.value=pos[2];}else{p.setPosition(pos[0],pos[1],pos[2]);}});}
+      function hook(v){
+        if(hooked.has(v)||!AC||!sameOrigin(v))return;
+        try{ if(!ctx){ctx=new AC();} if(ctx.state!=='running'){ctx.resume();return;}
+          var src=ctx.createMediaElementSource(v), p=ctx.createPanner();
+          p.panningModel='HRTF'; p.distanceModel='inverse'; p.refDistance=1; p.rolloffFactor=0.7;
+          src.connect(p); p.connect(ctx.destination); panners.push(p); hooked.add(v); apply();
+        }catch(e){ hooked.add(v); }
+      }
+      window.__xrSetPos=function(x,y,z){pos=[x,y,z];apply();};
+      var cv=document.createElement('canvas'), c2=cv.getContext('2d'), lastT=-1, sentNone=false;
+      function post(m){try{webkit.messageHandlers.xrVideo.postMessage(m);}catch(e){}}
+      setInterval(function(){
+        var best=null, ba=0;
+        document.querySelectorAll('video').forEach(function(v){ if(!v.paused) hook(v);
+          var r=v.getBoundingClientRect(), a=r.width*r.height; if(a>ba&&r.width>40&&r.bottom>0&&r.top<innerHeight){best=v;ba=a;} });
+        if(!best||best.readyState<2||!best.videoWidth){ if(!sentNone){post({none:1});sentNone=true;} return; }
+        sentNone=false;
+        if(best.paused&&best.currentTime===lastT) return; lastT=best.currentTime;
+        var r=best.getBoundingClientRect(), w=Math.min(512,best.videoWidth), h=Math.round(w*best.videoHeight/best.videoWidth);
+        if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}
+        try{ c2.drawImage(best,0,0,w,h);
+          post({img:cv.toDataURL('image/jpeg',0.62),x:r.left,y:r.top,w:r.width,h:r.height,vw:best.videoWidth,vh:best.videoHeight});
+        }catch(e){ post({tainted:1}); }
+      }, 50);
+    })();
+    """
+}
+
+/// Forwards page messages without the web view keeping the browser window alive.
+private final class MessageRelay: NSObject, WKScriptMessageHandler {
+    weak var target: BrowserWindow?
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.received(message.body)
+    }
 }
 
 /// What the on-screen keyboard bar is typing into.

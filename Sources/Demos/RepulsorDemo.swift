@@ -317,7 +317,7 @@ final class RepulsorDemo: DemoBase {
         e.node.runAction(.scale(to: 1, duration: 0.35))
         root.addChildNode(e.node)
         enemies.append(e)
-        Synth.shared.play("pop", volume: 0.25)
+        Synth.shared.play("pop", volume: 0.6, at: pos)
     }
 
     private func playerHit(by e: Enemy) {
@@ -400,7 +400,7 @@ final class RepulsorDemo: DemoBase {
         }
         let beamLen = target?.1 ?? wallDist
         beam(from: origin, to: origin + dir * beamLen)
-        Synth.shared.play("whoosh", volume: 0.18)
+        Synth.shared.play("whoosh", volume: 0.3, at: origin + dir * min(beamLen, 1.5))
         UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.6)
 
         if let hit = target {
@@ -411,11 +411,11 @@ final class RepulsorDemo: DemoBase {
                 burst(at: e.center, color: UIColor(red: 0.6, green: 0.9, blue: 1, alpha: 1), count: 36)
                 remove(e)
                 score += 10 * max(1, wave)
-                Synth.shared.play("perfect", volume: 0.5)
+                Synth.shared.play("perfect", volume: 0.8, at: e.center)
             } else {
                 burst(at: e.center, color: .white, count: 10)
                 e.node.simdPosition -= SIMD3<Float>(dir.x, 0, dir.z) * 0.12
-                Synth.shared.play("good", volume: 0.4)
+                Synth.shared.play("good", volume: 0.7, at: e.center)
             }
         } else if wallDist < maxRange {
             burst(at: origin + dir * wallDist, color: UIColor(red: 0.7, green: 0.9, blue: 1, alpha: 1), count: 12)
